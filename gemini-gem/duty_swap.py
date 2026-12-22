@@ -1623,7 +1623,13 @@ def verify_custom_swap(
     keep_dates = {
         dt
         for dt, oa, _ in normalized_legs
-        if oa in {"Off", "9-5"} and roster.schedule[dt][orig_canon].shift not in {"Off", "9-5"}
+        if (oa == "Off" and roster.schedule[dt][orig_canon].shift != "Off")
+        or (
+            oa == "9-5"
+            and dt.weekday() < 5
+            and dt not in roster.ph_dates
+            and roster.schedule[dt][orig_canon].shift not in {"Off", "9-5"}
+        )
     }
     blocked_dates = unavailable if isinstance(unavailable, set) else parse_unavailable_dates(unavailable)
     work_roster = _clone_roster_with_unavailable(roster, orig_canon, blocked_dates, keep_dates)

@@ -731,6 +731,7 @@ class TestCustomSwapVerifier(unittest.TestCase):
                 (d_sat2, "9-9", "Off"),
             ],
             today=date(2027, 1, 25),
+            unavailable="2027-01-31",
         )
         self.assertTrue(res["verified"])
         self.assertEqual(res["orig_total_before"], 12.0)
@@ -739,6 +740,21 @@ class TestCustomSwapVerifier(unittest.TestCase):
         self.assertEqual(res["partner_total_after"], 12.0)
         self.assertIn("**Shift duty swapping**", res["form_markdown"])
         self.assertIn("hours_balanced_0h", res["checks"])
+
+        res_blocked_payback = ds.verify_custom_swap(
+            roster,
+            "Daniel",
+            "Bob",
+            legs=[
+                (d_sun, "Off", "9-5"),
+                (d_sat1, "Off", "9-1"),
+                (d_sat2, "9-9", "Off"),
+            ],
+            today=date(2027, 1, 25),
+            unavailable="2027-02-27",
+        )
+        self.assertFalse(res_blocked_payback["verified"])
+        self.assertTrue(any("unavailable_staff" in f for f in res_blocked_payback["failures"]))
 
     def test_verify_custom_swap_rejects_unbalanced_and_weekly_rest_violation(self) -> None:
         d_sat_ala = date(2027, 1, 23)
