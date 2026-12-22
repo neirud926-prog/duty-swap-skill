@@ -30,20 +30,21 @@ When the user supplies a new `.xlsx` file:
 
 Completion criterion: `import` exits `0` with `status: "imported"`.
 
-## Step 3: Grill for Swap Objective, Planned Unavailable Dates & Preferences
+## Step 3: Grill for Swap Objective & Preferences Before Searching
 
-Ask in one concise round (in the user's chosen language):
+Before running the first swap search, ask in one concise round (in the user's chosen language; skip anything already answered):
 
 1. **Who are you?** (Full name or calendar short name / initials; save via `setup --staff "<name>"` if not set).
 2. **Which date do you want to swap away?** (And whether the goal is to apply for Annual Leave — reminder: taking AL requires holding a weekday `9-5` shift).
-3. **Are there any other dates/ranges you plan to take AL or cannot work?** (Optional — pass into `--unavailable "YYYY-MM-DD..YYYY-MM-DD,..."` so the solver blocks them as planned AL!).
-4. **Who would you prefer to ask first, or avoid asking?** (Optional; "anyone" is fine).
+3. **Are there any dates, date ranges, or whole months you want to avoid working in return?** (e.g., planned AL ranges → `--unavailable "YYYY-MM-DD..YYYY-MM-DD,..."`; busy months → `--avoid-months "2,3"` or `"Feb,Mar"`).
+4. **Are there any shift types you prefer NOT to take in return?** (Optional — e.g., no `Night`, no `1-9`, no `9-6`, no `9-9` → `--avoid-shifts "Night,1-9"`).
+5. **Who would you prefer to ask first, or avoid asking?** (Optional; "anyone" is fine → `--prefer` / `--avoid`).
 
 Immediately run `python3 <skill_dir>/scripts/duty_swap.py inspect --staff "<name>" --date "<date>"` to verify their exact active shift, PH / Sat-PH Sunday status, and whether AL leave slots on that date are already taken.
 
 - If the user is already on weekday `9-5` or `Off`, inform them immediately that no duty swap is needed and report the date's booked leave slots.
 
-Completion criterion: exact active shift, planned unavailable dates, and user preferences are verified from `inspect`.
+Completion criterion: exact active shift, unavailable dates/months, avoided shifts, and colleague preferences are verified before solving.
 
 ## Step 4: Solve & Counter-Check Verify Ranked Options (Easiest → Hardest)
 
@@ -53,22 +54,32 @@ Run:
 python3 <skill_dir>/scripts/duty_swap.py find \
   --staff "<name>" --date "<YYYY-MM-DD>" \
   [--unavailable "YYYY-MM-DD..YYYY-MM-DD,..."] \
+  [--avoid-months "2,3"] [--avoid-shifts "Night,1-9"] \
   [--prefer "<A,B>"] [--avoid "<C>"] [--window <days>] --top 8 --json
 ```
 
 **Mandatory Counter-Check Gate**: Only present options where `verified: true` from `duty_swap.py`'s independent `verify_swap_option()` pass (`no_past_dates`, `raw_slot_availability`, `hours_balanced_0h`, `night_sleeping_coupled`, `weekly_true_rest_day_ok`, `consecutive_streak_ok`, `sr_30day_protection_ok`). If zero verified options appear on a tight weekend date, rerun once with `--window 150` before reporting back; never invent unverified fallback options.
 
+**Custom Equal-Hour Swap Verifier**: Any equal-hour combination that satisfies availability, rest-day, `SR`, and streak rules is legal — the Level 1 patterns below are illustrative examples, not a closed list. If the user (or you) wants to test a specific custom multi-day swap with a colleague, run:
+
+```bash
+python3 <skill_dir>/scripts/duty_swap.py verify \
+  --orig "<name>" --partner "<colleague>" \
+  --leg "<YYYY-MM-DD>:<orig_after>:<partner_after>" \
+  [--leg ...] [--unavailable "..."] --json
+```
+
 Present verified options in the user's preferred language, grouped strictly **Easiest → Hardest**:
 
 - **Level 0 (Easiest)**: 0 h PH or Sat-PH Sunday one-way giveaway (recipient earns AH or SR).
-- **Level 1 (Easy — 1 Colleague)**: Same-day direct (`10-6 ↔ 9-5`, `12 h` Night+Sleeping ↔ `9-5 + 9-1`), reciprocal swap, weekend `9-1 × 2 ↔ 9-5`, or `9-1 + 1-9 → 9-9` merge.
+- **Level 1 (Easy — 1 Colleague)**: Any legal equal-hour swap with one colleague (illustrative examples: same-day direct `10-6 ↔ 9-5`, `12 h` Night+Sleeping ↔ `9-5 + 9-1`, reciprocal swaps, weekend `9-1 × 2 ↔ 9-5`, or `9-1 + 1-9 → 9-9` merges).
 - **Level 2 (Harder — 2 Steps / 2 Colleagues)**: Chain swap where a helper clears a busy colleague first.
 
 For each option show: rank number, difficulty tier, colleague(s) involved, exact swapped dates/shifts, score rationale, a brief `Counter-check passed` confirmation, any AL leave-slot notice, and any `Sun–Sat` / `SR` relocation note.
 
-Ask the user which option number(s) they want to pick, or whether they want to add unavailable dates / filter by another colleague.
+Ask the user which option number(s) they want to pick, or whether they want to test a custom swap idea / adjust filters.
 
-Completion criterion: every displayed option carries `verified: true` from `duty_swap.py find --json`.
+Completion criterion: every displayed option carries `verified: true` from `duty_swap.py find --json` or `duty_swap.py verify --json`.
 
 ## Step 5: Output Shift Duty Swapping Form & Colleague Message
 

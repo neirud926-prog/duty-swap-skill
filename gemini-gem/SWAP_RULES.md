@@ -32,17 +32,17 @@ Any shift worked on a **Sat-PH Sunday** (a Sunday immediately following a Saturd
 
 ## 3. Hard Swap Rules
 
-1. **Exact Working Hours Balance**: Across all dates on a **Shift duty swapping** form, each involved staff member's total working hours after the swap must equal their total working hours before the swap (net change `0 h`).
+1. **General Equal-Hour Swap Rule (Exact Working Hours Balance)**: Any swap combination across one or more dates is allowed as long as every involved staff member's total working hours after the swap equal their total working hours before the swap (net change `0 h`) and all availability, rest-day, `SR`, coupling, and streak invariants below hold. Concrete swap patterns listed below (such as `10-6 ↔ 9-5`, `9-1 × 2 ↔ 9-5`, `9-1 + 1-9 → 9-9`, or `Fri Night + Sat Sleeping ↔ Fri 9-5 + Sat 9-1`) are **illustrative examples**, not a closed list — any custom equal-hour proposal can be counter-checked via `duty_swap.py verify` (or `verify_custom_swap()`).
 2. **No Past Dates**: Never propose swapping into a date earlier than today.
-3. **Weekday vs Weekend Compatibility**:
+3. **Weekday vs Weekend Compatibility (with Illustrative Examples)**:
    - **Weekday `9-6` (9 h)**: Weekday only; must balance with 9 h weekday shifts (e.g., reciprocal weekday `9-6`).
-   - **Weekday `10-6` (8 h)**: Can direct-swap on the same day with any available weekday `9-5` colleague (no payback required).
-   - **Weekday `1-9` (8 h)**: Reciprocal future weekday `1-9` swap (fair), or same-day direct swap with weekday `9-5` (favor, 8 h = 8 h).
-   - **Weekend Sat ↔ Sun (Non-PH, Non-Sat-PH-Sun)**: Interchangeable whenever working hours balance, including 2-for-1 (`9-1 × 2 = 8 h` ↔ `9-5` or `1-9`) and same-day merge (`9-1` + `1-9` → `9-9`, 12 h).
+   - **Weekday `10-6` (8 h)**: Example — can direct-swap on the same day with any available weekday `9-5` colleague (no payback required).
+   - **Weekday `1-9` (8 h)**: Example — reciprocal future weekday `1-9` swap (fair), or same-day direct swap with weekday `9-5` (favor, 8 h = 8 h).
+   - **Weekend Sat ↔ Sun (Non-PH, Non-Sat-PH-Sun)**: Interchangeable whenever working hours balance — examples include 1-for-1 (`9-5 ↔ 1-9`), 2-for-1 (`9-1 × 2 = 8 h` ↔ `9-5` or `1-9`), and same-day merges (`9-1` + `1-9` → `9-9`, 12 h).
    - **Public Holiday (`PH`) or Sat-PH Sunday (0 h)**: Can be given away one-way (Level 0) to any available colleague on `Off`; recipient earns `AH` (PH) or `SR` (Sat-PH Sunday). Cannot balance an 8 h or 4 h regular shift.
 4. **Coupled `Night + Sleeping` Block** (never split):
-   - **Same-dates 12 h direct swap**: e.g. `Fri Night (3 h) + Sat Sleeping (9 h)` ↔ `Fri 9-5 (8 h) + Sat 9-1 (4 h)` (12 h = 12 h, no future payback).
-   - **Reciprocal Night Block**:
+   - **Example — Same-dates 12 h direct swap**: `Fri Night (3 h) + Sat Sleeping (9 h)` ↔ `Fri 9-5 (8 h) + Sat 9-1 (4 h)` (12 h = 12 h, no future payback).
+   - **Example — Reciprocal Night Block**:
      - Normal 12 h (`3 + 9`): `Mon–Thu` ↔ `Mon–Thu`; `Fri–Sat` / `Sun–Mon` ↔ `Fri–Sat` / `Sun–Mon`; `Sat–Sun` ↔ `Sat–Sun`.
      - Cross-PH partial hours: `(3 h + 0 h)` ↔ `(3 h + 0 h)` only; `(0 h + 9 h)` ↔ `(0 h + 9 h)` only.
      - Double-PH / 0 h `(0 h + 0 h)`: Level 0 giveaway.

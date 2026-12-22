@@ -567,6 +567,259 @@ class TestSwapRulesAndSolver(unittest.TestCase):
         self.assertTrue(any("unbalanced_hours" in r for r in reasons))
 
 
+class TestVisualAuditParserRegressions(unittest.TestCase):
+    def test_dl1_typo_and_unclosed_paren_extraction(self) -> None:
+        staff = ["Alice", "Charlie", "Shirley"]
+        aliases = ds._build_aliases(staff)
+        self.assertEqual(
+            ds._extract_staff_mentions("Ailce", staff, aliases),
+            [ds.StaffMention("Alice", "")],
+        )
+        self.assertEqual(
+            ds._extract_staff_mentions("Sheirley", staff, aliases),
+            [ds.StaffMention("Shirley", "")],
+        )
+        self.assertEqual(
+            ds._extract_staff_mentions("Shirely(am)", staff, aliases),
+            [ds.StaffMention("Shirley", "(am)")],
+        )
+        self.assertEqual(
+            ds._extract_staff_mentions("Charlie(ALA0", staff, aliases),
+            [ds.StaffMention("Charlie", "(ALA0")],
+        )
+
+    def test_weekday_queue_priority_pmh_overflow_and_specific_leave_preservation(self) -> None:
+        staff = ["Alice", "Bob", "Charlie", "David", "Evelyn"]
+        aliases = ds._build_aliases(staff)
+        grid = {
+            (4, "E"): "1",
+            (4, "J"): "2",
+            (5, "E"): "Alice(AH for 6/2/27)",
+            (8, "E"): "QUEUING PRIORITY",
+            (9, "E"): "Alice",
+            (9, "J"): "Bob",
+            (10, "J"): "Evelyn(pm)",
+            (11, "J"): "Sleeping",
+            (11, "K"): "9-6",
+            (11, "L"): "1-9",
+            (11, "M"): "Night",
+            (12, "J"): "Charlie",
+            (12, "K"): "Ailce",
+            (12, "M"): "Evelyn",
+            (14, "J"): "PMH",
+            (14, "L"): "David",
+        }
+        day_mon = {s: ds.DayAssignment("9-5") for s in staff}
+        leaves_mon: list[str] = []
+        ds._parse_weekday(grid, 4, 23, "E", ["D", "E", "F", "G", "H"], day_mon, leaves_mon, staff, aliases, week_queue_row=8)
+        self.assertEqual(day_mon["Alice"].shift, "AH")
+
+        day_tue = {s: ds.DayAssignment("9-5") for s in staff}
+        leaves_tue: list[str] = []
+        ds._parse_weekday(grid, 4, 23, "J", ["I", "J", "K", "L", "M"], day_tue, leaves_tue, staff, aliases, week_queue_row=8)
+        self.assertEqual(day_tue["Bob"].shift, "9-5")
+        self.assertEqual(day_tue["Alice"].shift, "9-6")
+        self.assertEqual(day_tue["David"].shift, "1-9")
+        self.assertEqual(day_tue["Evelyn"].shift, "Night")
+        self.assertEqual(day_tue["Evelyn"].half_leave, "PM")
+
+    def test_saturday_am_leave_preserves_non_morning_shifts_and_ala_specificity(self) -> None:
+        staff = ["Alice", "Bob", "Charlie", "David", "Evelyn"]
+        aliases = ds._build_aliases(staff)
+        grid = {
+            (23, "AD"): "9",
+            (24, "AD"): "Alice(am)",
+            (25, "AD"): "Bob(am)",
+            (26, "AD"): "Charlie(am)",
+            (27, "AE"): "David(ALA)",
+            (28, "AD"): "David",
+            (29, "AD"): "Sleeping",
+            (29, "AE"): "9-5",
+            (29, "AF"): "1-9",
+            (29, "AG"): "Night",
+            (30, "AD"): "Alice",
+            (30, "AE"): "Evelyn",
+            (32, "AD"): "9-1",
+            (32, "AF"): "Bob",
+            (33, "AD"): "Charlie",
+            (34, "AF"): "Bob",
+            (37, "AD"): "Day Off",
+        }
+        day_sat = {s: ds.DayAssignment("Off") for s in staff}
+        leaves_sat: list[str] = []
+        ds._parse_saturday(grid, 23, 42, "AD", ["AC", "AD", "AE", "AF", "AG"], day_sat, leaves_sat, staff, aliases)
+        self.assertEqual(day_sat["Alice"].shift, "Sleeping")
+        self.assertEqual(day_sat["Alice"].half_leave, "AM")
+        self.assertEqual(day_sat["Bob"].shift, "1-9")
+        self.assertEqual(day_sat["Bob"].half_leave, "AM")
+        self.assertEqual(day_sat["Charlie"].shift, "AL")
+        self.assertEqual(day_sat["David"].shift, "ALA")
+
+
+class TestPreferenceFilters(unittest.TestCase):
+    def test_avoid_months_and_avoid_shifts_filters(self) -> None:
+        d_target = date(2027, 1, 31)
+        d_feb_95 = date(2027, 2, 14)
+        d_mar_19 = date(2027, 3, 7)
+        d_mar_95 = date(2027, 3, 21)
+        roster = _make_roster(
+            ["Daniel", "Bob", "Chris"],
+            date(2027, 1, 25),
+            70,
+            overrides={
+                (d_target, "Daniel"): "9-5",
+                (d_feb_95, "Bob"): "9-5",
+                (d_mar_19, "Chris"): "1-9",
+                (d_mar_95, "Bob"): "9-5",
+            },
+        )
+        res_feb_blocked = ds.find_swaps(
+            roster,
+            "Daniel",
+            d_target,
+            today=date(2027, 1, 25),
+            avoid_months="Feb",
+        )
+        payback_dates_feb = {r.dt for o in res_feb_blocked["options"] for f in o.forms for r in f.rows if r.dt != d_target}
+        self.assertNotIn(d_feb_95, payback_dates_feb)
+        self.assertIn(d_mar_19, payback_dates_feb)
+        self.assertEqual(res_feb_blocked["avoid_months"], ["2027-02"])
+
+        res_both = ds.find_swaps(
+            roster,
+            "Daniel",
+            d_target,
+            today=date(2027, 1, 25),
+            avoid_months="2027-02",
+            avoid_shifts="1-9",
+        )
+        self.assertEqual(len(res_both["options"]), 1)
+        self.assertEqual(res_both["avoid_shifts"], ["1-9"])
+        self.assertEqual([r.dt for r in res_both["options"][0].forms[0].rows], [d_target, d_mar_95])
+
+    def test_parse_avoid_months_and_shifts_validation(self) -> None:
+        self.assertEqual(ds.parse_avoid_months("2,2027-03,Apr", 2027), {(2027, 2), (2027, 3), (2027, 4)})
+        self.assertEqual(ds.parse_avoid_shifts("night,1-9"), {"Night", "Sleeping", "1-9"})
+        with self.assertRaises(ValueError):
+            ds.parse_avoid_months("13", 2027)
+        with self.assertRaises(ValueError):
+            ds.parse_avoid_shifts("unknown-shift")
+
+
+class TestCustomSwapVerifier(unittest.TestCase):
+    def test_verify_custom_swap_accepts_creative_multi_day_equal_hour_combo(self) -> None:
+        d_sun = date(2027, 1, 31)
+        d_sat1 = date(2027, 2, 13)
+        d_sat2 = date(2027, 2, 27)
+        roster = _make_roster(
+            ["Daniel", "Bob"],
+            date(2027, 1, 25),
+            50,
+            overrides={
+                (d_sun, "Daniel"): "9-5",
+                (d_sat1, "Daniel"): "9-1",
+                (d_sat2, "Bob"): "9-9",
+            },
+        )
+        res = ds.verify_custom_swap(
+            roster,
+            "Daniel",
+            "Bob",
+            legs=[
+                (d_sun, "Off", "9-5"),
+                (d_sat1, "Off", "9-1"),
+                (d_sat2, "9-9", "Off"),
+            ],
+            today=date(2027, 1, 25),
+        )
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["orig_total_before"], 12.0)
+        self.assertEqual(res["orig_total_after"], 12.0)
+        self.assertEqual(res["partner_total_before"], 12.0)
+        self.assertEqual(res["partner_total_after"], 12.0)
+        self.assertIn("**Shift duty swapping**", res["form_markdown"])
+        self.assertIn("hours_balanced_0h", res["checks"])
+
+    def test_verify_custom_swap_rejects_unbalanced_and_weekly_rest_violation(self) -> None:
+        d_sat_ala = date(2027, 1, 23)
+        d_sun = date(2027, 1, 24)
+        d_sun2 = date(2027, 1, 31)
+        roster = _make_roster(
+            ["Daniel", "Bob"],
+            date(2027, 1, 18),
+            21,
+            overrides={
+                (d_sat_ala, "Daniel"): "ALA",
+                (d_sun, "Bob"): "9-5",
+                (d_sun2, "Daniel"): "9-5",
+            },
+        )
+        res_rest = ds.verify_custom_swap(
+            roster,
+            "Daniel",
+            "Bob",
+            legs=[(d_sun2, "Off", "9-5"), (d_sun, "9-5", "Off")],
+            today=date(2027, 1, 18),
+        )
+        self.assertFalse(res_rest["verified"])
+        self.assertTrue(any("0 true Rest Days" in f for f in res_rest["failures"]))
+        self.assertEqual(res_rest["form_markdown"], "")
+
+        res_unbal = ds.verify_custom_swap(
+            roster,
+            "Daniel",
+            "Bob",
+            legs=[(d_sun2, "Off", "9-5")],
+            today=date(2027, 1, 18),
+        )
+        self.assertFalse(res_unbal["verified"])
+        self.assertTrue(any("unbalanced_hours" in f for f in res_unbal["failures"]))
+
+    def test_cli_verify_json_pass_and_fail_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "calendar.xlsx"
+            data_dir = Path(td) / "data"
+            _build_minimal_xlsx(xlsx)
+
+            old_stdout = sys.stdout
+            try:
+                buf_ok = io.StringIO()
+                sys.stdout = buf_ok
+                rc_ok = ds.main([
+                    "--data-dir", str(data_dir),
+                    "verify",
+                    "--xlsx", str(xlsx),
+                    "--orig", "ML",
+                    "--partner", "KH",
+                    "--leg", "2027-01-01:Off:9-5",
+                    "--today", "2027-01-01",
+                    "--json",
+                ])
+                self.assertEqual(rc_ok, 0)
+                payload_ok = json.loads(buf_ok.getvalue())
+                self.assertTrue(payload_ok["verified"])
+                self.assertIn("**Shift duty swapping**", payload_ok["form_markdown"])
+
+                buf_bad = io.StringIO()
+                sys.stdout = buf_bad
+                rc_bad = ds.main([
+                    "--data-dir", str(data_dir),
+                    "verify",
+                    "--xlsx", str(xlsx),
+                    "--orig", "ML",
+                    "--partner", "KH",
+                    "--leg", "2027-01-04:Off:9-5",
+                    "--today", "2027-01-01",
+                    "--json",
+                ])
+                self.assertEqual(rc_bad, 1)
+                payload_bad = json.loads(buf_bad.getvalue())
+                self.assertFalse(payload_bad["verified"])
+                self.assertTrue(payload_bad["failures"])
+            finally:
+                sys.stdout = old_stdout
+
+
 class TestPackagingSync(unittest.TestCase):
     def test_gemini_gem_pack_matches_skill_sources(self) -> None:
         repo = Path(__file__).resolve().parents[1]

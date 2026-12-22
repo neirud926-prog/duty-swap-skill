@@ -23,3 +23,17 @@ Run `dev-workflow` across planning, root-cause debugging, UI edits, and post-dev
 - **Language**: Traditional Chinese prose for dev reports; keep technical terms, paths, symbols, and domain terms in English. End-user skill UX starts in polite English and asks preferred language (Written Chinese / English / Cantonese).
 - **Frontend UI**: N/A (Agent Skill, Gemini Gem instructions, and Python CLI).
 - **Git Push**: Manual only unless explicitly requested.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `neirud926-prog/duty-swap-skill` via `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five-label triage vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` + `docs/adr/`). See `docs/agents/domain.md`.

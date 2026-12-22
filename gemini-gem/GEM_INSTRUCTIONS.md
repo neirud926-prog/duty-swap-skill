@@ -18,20 +18,21 @@ On the very first message of every new chat:
 
 Completion criterion: user's preferred language is known and an `.xlsx` calendar file is uploaded in this chat.
 
-## Step 2: Grill for Target Date, Planned Unavailable Dates & Preferences
+## Step 2: Grill for Target Date & Preferences Before Searching
 
-Once the `.xlsx` file is uploaded, switch to the user's preferred language and ask in one short round (skip anything already answered):
+Once the `.xlsx` file is uploaded, switch to the user's preferred language and ask in one short round before running the first search (skip anything already answered):
 
 1. **Your name** (or calendar short name / initials).
 2. **Which date you want to swap away** — and whether you plan to apply for Annual Leave (note: taking AL requires holding weekday `9-5`).
-3. **Any other dates or date ranges you plan to take AL or cannot work** (optional — pass directly into `unavailable=...`).
-4. **Who you prefer to ask first, or avoid asking** (optional — "anyone" is fine).
+3. **Any dates, date ranges, or whole months you want to avoid working in return** (optional — pass date ranges into `unavailable=...` and months into `avoid_months=...`, e.g. `"2,3"` or `"Feb,Mar"`).
+4. **Any shift types you prefer NOT to take in return** (optional — e.g., `Night`, `1-9`, `9-6`, `9-9` → pass into `avoid_shifts=...`).
+5. **Who you prefer to ask first, or avoid asking** (optional — "anyone" is fine).
 
-Completion criterion: staff name, target date, planned unavailable dates, and colleague preferences are clear.
+Completion criterion: staff name, target date, unavailable dates/months, avoided shifts, and colleague preferences are clear before running the solver.
 
 ## Step 3: Execute `duty_swap.py` + Mandatory Counter-Check in Python Code Execution
 
-Run this loader in Python Code Execution for EVERY lookup, follow-up date exclusion, and swap search (it automatically locates `duty_swap.py` and the uploaded `.xlsx`, resolves OOXML cell-inherited strikethroughs, runs the solver, AND runs the independent 7-point `verify_swap_option()` counter-check on every option):
+Run this loader in Python Code Execution for EVERY lookup, follow-up filter change, and swap search (it automatically locates `duty_swap.py` and the uploaded `.xlsx`, resolves OOXML cell-inherited strikethroughs, runs the solver, AND runs the independent 7-point `verify_swap_option()` counter-check on every option):
 
 ```python
 import glob, importlib.util, os, sys
@@ -58,9 +59,11 @@ res = ds.find_swaps(
     staff_name="<STAFF>",
     target_date=date(2027, 1, 31),
     today=date.today(),
-    prefer=[],       # e.g. ["Alex", "Chris"]
-    avoid=[],        # e.g. ["Jordan"]
-    unavailable="",  # e.g. "2027-01-23..2027-01-31,2027-02-05..2027-02-28"
+    prefer=[],        # e.g. ["Alex", "Chris"]
+    avoid=[],         # e.g. ["Jordan"]
+    unavailable="",   # e.g. "2027-01-23..2027-01-31,2027-02-05..2027-02-28"
+    avoid_months="",  # e.g. "2,3" or "Feb,Mar"
+    avoid_shifts="",  # e.g. "Night,1-9"
     top_n=8,
 )
 print("STAFF:", res["staff"], "| SHIFT:", res["current_shift"], "| HOURS:", res["hours"],
@@ -78,7 +81,7 @@ for i, o in enumerate(res["options"], 1):
         print(ds.format_swap_form_md(f, o.consecutive_ok))
 ```
 
-- Whenever the user adds planned AL dates or asks to avoid specific dates, ALWAYS re-run `ds.find_swaps(..., unavailable=...)` in Python — never filter previous options by eye.
+- Whenever the user adds planned AL dates, avoided months, or avoided shifts, ALWAYS re-run `ds.find_swaps(...)` in Python — never filter previous options by eye.
 - If `res["options"]` is empty on a tight weekend date, rerun once with `window_days=150` (and up to `window_days=240` if still empty). Never fabricate options outside `duty_swap.py` verified output.
 - If `res["notice"]` says the user is already on weekday `9-5` or `Off`, tell them immediately that no swap is needed and show the date's booked leave slots.
 
@@ -89,10 +92,12 @@ Completion criterion: Python Code Execution succeeds and every option passes `as
 Present ONLY verified results (`o.verified == True`) clearly in the user's preferred language, ordered **Easiest → Hardest**:
 
 - **Level 0 — Easiest (0 h PH or Sat-PH Sunday Giveaway)**: 1 colleague takes the 0 h shift and earns 1 AH (PH) or SR (Sat-PH Sunday); zero payback.
-- **Level 1 — Easy (1 Colleague)**: Same-day direct (`10-6 ↔ 9-5`, `12 h` Night+Sleeping ↔ `9-5 + 9-1`), reciprocal swap, weekend `9-1 × 2 ↔ 9-5`, or `9-1 + 1-9 → 9-9` merge.
+- **Level 1 — Easy (1 Colleague)**: Any legal equal-hour swap with one colleague (illustrative examples — not a closed list: same-day direct `10-6 ↔ 9-5`, `12 h` Night+Sleeping ↔ `9-5 + 9-1`, reciprocal swaps, weekend `9-1 × 2 ↔ 9-5`, or `9-1 + 1-9 → 9-9` merges).
 - **Level 2 — Harder (2 Steps / 2 Colleagues)**: A helper clears a busy colleague's shift first so that colleague can swap with you.
 
-For each option, list: option number, difficulty level, colleague(s), exact dates & shifts swapped, score highlight, `Counter-check passed` confirmation, and any `Sun–Sat` / `SR` relocation reminder or AL leave-slot warning. Then ask: **Which option would you like to choose?** (Or ask if they have additional unavailable dates or preferred colleagues.)
+If the user proposes a custom multi-day equal-hour swap with a specific colleague, ALWAYS counter-check it in Python with `ds.verify_custom_swap(roster, orig_staff, partner_staff, legs=[(date(...), orig_after, partner_after), ...], today=date.today(), unavailable=...)` before saying it is valid or printing a Swap Form.
+
+For each option, list: option number, difficulty level, colleague(s), exact dates & shifts swapped, score highlight, `Counter-check passed` confirmation, and any `Sun–Sat` / `SR` relocation reminder or AL leave-slot warning. Then ask: **Which option would you like to choose?** (Or ask if they want to test a custom swap idea or adjust filters.)
 
 Completion criterion: user sees only counter-checked options sorted easiest to hardest and is prompted to choose.
 

@@ -384,6 +384,37 @@ def _build_aliases(staff: list[str]) -> dict[str, str]:
     return aliases
 
 
+def _is_damerau_levenshtein_1(a: str, b: str) -> bool:
+    if a == b:
+        return False
+    la, lb = len(a), len(b)
+    if abs(la - lb) > 1:
+        return False
+    if la == lb:
+        diffs = [i for i in range(la) if a[i] != b[i]]
+        if len(diffs) == 1:
+            return True
+        return (
+            len(diffs) == 2
+            and diffs[1] == diffs[0] + 1
+            and a[diffs[0]] == b[diffs[1]]
+            and a[diffs[1]] == b[diffs[0]]
+        )
+    shorter, longer = (a, b) if la < lb else (b, a)
+    i = j = 0
+    skipped = False
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] == longer[j]:
+            i += 1
+            j += 1
+        elif not skipped:
+            skipped = True
+            j += 1
+        else:
+            return False
+    return True
+
+
 def _extract_staff_mentions(text: str, staff: list[str], aliases: dict[str, str]) -> list[StaffMention]:
     if not text:
         return []
@@ -392,7 +423,7 @@ def _extract_staff_mentions(text: str, staff: list[str], aliases: dict[str, str]
         return []
     keys = sorted(aliases.keys(), key=len, reverse=True)
     pattern = re.compile(
-        r"(?<![A-Za-z])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z])(?:\s*(\([^)]*\)))?",
+        r"(?<![A-Za-z])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z])(?:\s*(\([^)]*(?:\)|$)))?",
         re.IGNORECASE,
     )
     results: list[StaffMention] = []
@@ -404,18 +435,29 @@ def _extract_staff_mentions(text: str, staff: list[str], aliases: dict[str, str]
         matched_spans.append((m.start(), m.end()))
 
     collapsed_map: dict[str, list[str]] = defaultdict(list)
+    single_word_staff: list[str] = []
     for s in staff:
         if " " not in s and len(s) >= 4:
             collapsed_map[re.sub(r"([a-z])\1+", r"\1", s.lower())].append(s)
+        if " " not in s and len(s) >= 5:
+            single_word_staff.append(s)
     unique_collapsed = {k: v[0] for k, v in collapsed_map.items() if len(v) == 1}
-    if unique_collapsed:
-        for m in re.finditer(r"(?<![A-Za-z])([A-Za-z]{4,})(?![A-Za-z])(?:\s*(\([^)]*\)))?", cleaned):
-            if any(a <= m.start() < b or a < m.end() <= b for a, b in matched_spans):
-                continue
-            tok = m.group(1).lower()
-            ckey = re.sub(r"([a-z])\1+", r"\1", tok)
-            if ckey in unique_collapsed and tok not in aliases:
-                results.append(StaffMention(staff=unique_collapsed[ckey], annotation=(m.group(2) or "").strip()))
+    for m in re.finditer(r"(?<![A-Za-z])([A-Za-z]{4,})(?![A-Za-z])(?:\s*(\([^)]*(?:\)|$)))?", cleaned):
+        if any(a <= m.start() < b or a < m.end() <= b for a, b in matched_spans):
+            continue
+        tok = m.group(1).lower()
+        if tok in aliases:
+            continue
+        ckey = re.sub(r"([a-z])\1+", r"\1", tok)
+        if ckey in unique_collapsed:
+            results.append(StaffMention(staff=unique_collapsed[ckey], annotation=(m.group(2) or "").strip()))
+            matched_spans.append((m.start(), m.end()))
+            continue
+        if len(tok) >= 5:
+            dl_matches = [s for s in single_word_staff if s[0].lower() == tok[0] and _is_damerau_levenshtein_1(tok, s.lower())]
+            if len(dl_matches) == 1:
+                results.append(StaffMention(staff=dl_matches[0], annotation=(m.group(2) or "").strip()))
+                matched_spans.append((m.start(), m.end()))
     return results
 
 
@@ -540,6 +582,17 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
             for w_idx, r_start in enumerate(week_rows):
                 r_end = week_rows[w_idx + 1] if w_idx + 1 < len(week_rows) else max_row + 1
                 week_dates = _resolve_week_dates(grid, r_start, yr, mo, days_in_month)
+                week_queue_row = next(
+                    (
+                        rr
+                        for rr in range(r_start + 1, r_end)
+                        for dn, _, bcols in DAY_BLOCKS
+                        if dn not in {"Sun", "Sat"}
+                        for bc in bcols
+                        if grid.get((rr, bc), "") == "QUEUING PRIORITY"
+                    ),
+                    None,
+                )
                 for dow_name, dcol, cols in DAY_BLOCKS:
                     if dow_name not in week_dates:
                         continue
@@ -565,7 +618,18 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
                     elif is_sat:
                         _parse_saturday(grid, r_start, r_end, dcol, cols, day_map, leave_slots[dt], staff, aliases)
                     else:
-                        _parse_weekday(grid, r_start, r_end, dcol, cols, day_map, leave_slots[dt], staff, aliases)
+                        _parse_weekday(
+                            grid,
+                            r_start,
+                            r_end,
+                            dcol,
+                            cols,
+                            day_map,
+                            leave_slots[dt],
+                            staff,
+                            aliases,
+                            week_queue_row=week_queue_row,
+                        )
 
                     schedule[dt] = day_map
 
@@ -648,7 +712,10 @@ def _parse_leave_entry(
         assign.half_leave = "AM"
         assign.notes.append(annot)
         if is_sat:
-            assign.shift = "AL"
+            if assign.shift == "9-9":
+                assign.shift = "1-9"
+            elif assign.shift not in {"Sleeping", "1-9", "Night"}:
+                assign.shift = "AL"
         return
     if "(pm)" in low:
         assign.half_leave = "PM"
@@ -666,7 +733,8 @@ def _parse_leave_entry(
         assign.shift = "SR"
         assign.notes.append(annot)
         return
-    assign.shift = "AL"
+    if assign.shift not in {"ALA", "AH", "SR", "SL"}:
+        assign.shift = "AL"
     if annot:
         assign.notes.append(annot)
 
@@ -681,6 +749,7 @@ def _parse_weekday(
     day_leaves: list[str],
     staff: list[str],
     aliases: dict[str, str],
+    week_queue_row: int | None = None,
 ) -> None:
     shift_hdr_row = None
     col_shift_map: dict[str, str] = {}
@@ -693,7 +762,7 @@ def _parse_weekday(
                     col_shift_map[cc] = lbl
             break
 
-    queue_row = None
+    queue_row = week_queue_row
     pmh_row = None
     ten_six_col = None
     ten_six_row = None
@@ -725,6 +794,17 @@ def _parse_weekday(
             if "(am)" not in annot.lower() and "(pm)" not in annot.lower():
                 full_day_leave_staff.add(person)
 
+    if queue_row is not None and shift_hdr_row is not None and queue_row < shift_hdr_row:
+        for r in range(queue_row + 1, shift_hdr_row):
+            txt = grid.get((r, dcol), "")
+            if not txt:
+                continue
+            for person, annot in _extract_staff_mentions(txt, staff, aliases):
+                low = annot.lower()
+                if "(am)" in low or "(pm)" in low:
+                    day_leaves.append(f"{person}{annot}")
+                    wkday_leaves.append((person, annot))
+
     if shift_hdr_row is not None:
         shift_end = min(x for x in [pmh_row, ten_six_row, meeting_row, r_end] if x is not None)
         for cc, sh_code in col_shift_map.items():
@@ -732,6 +812,10 @@ def _parse_weekday(
             for r in range(shift_hdr_row + 1, shift_end):
                 txt = grid.get((r, cc), "")
                 if txt:
+                    mentions.extend(_extract_staff_mentions(txt, staff, aliases))
+            if pmh_row is not None and cc != dcol and (ten_six_row != pmh_row or cc != ten_six_col):
+                txt = grid.get((pmh_row, cc), "")
+                if txt and txt not in {"PMH", "10-6"}:
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
             picked = _pick_last_active(mentions, full_day_leave_staff)
             if picked:
@@ -813,7 +897,8 @@ def _parse_saturday(
             for person, annot in _extract_staff_mentions(txt, staff, aliases):
                 day_leaves.append(f"{person}{annot}")
                 sat_leave_entries.append((person, annot))
-                if "(pm)" not in annot.lower():
+                low = annot.lower()
+                if "(am)" not in low and "(pm)" not in low:
                     sat_full_leave_staff.add(person)
 
     if shift_hdr_row is not None:
@@ -1316,6 +1401,64 @@ def parse_unavailable_dates(specs: list[str] | str | None) -> set[date]:
     return out
 
 
+def parse_avoid_months(specs: list[str] | str | set[int] | set[tuple[int, int]] | None, default_year: int) -> set[tuple[int, int]]:
+    if not specs:
+        return set()
+    if isinstance(specs, set):
+        out_s: set[tuple[int, int]] = set()
+        for entry in specs:
+            if isinstance(entry, tuple) and len(entry) == 2:
+                out_s.add((int(entry[0]), int(entry[1])))
+            else:
+                out_s.add((default_year, int(entry)))
+        return out_s
+    items = [x.strip() for x in specs.split(",") if x.strip()] if isinstance(specs, str) else [str(x).strip() for x in specs if str(x).strip()]
+    out: set[tuple[int, int]] = set()
+    for item in items:
+        m_ym = re.match(r"^(\d{4})[-/](\d{1,2})$", item)
+        if m_ym:
+            yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+            if not 1 <= mo <= 12:
+                raise ValueError(f"Invalid month in '{item}'.")
+            out.add((yr, mo))
+            continue
+        if item.isdigit():
+            mo = int(item)
+            if not 1 <= mo <= 12:
+                raise ValueError(f"Invalid month number '{item}'.")
+            out.add((default_year, mo))
+            continue
+        abbr = item[:3].capitalize()
+        if abbr in MONTH_MAP:
+            out.add((default_year, MONTH_MAP[abbr]))
+            continue
+        raise ValueError(f"Unsupported month format '{item}'. Use 1..12, YYYY-MM, or Jan..Dec.")
+    return out
+
+
+def parse_avoid_shifts(specs: list[str] | str | set[str] | None) -> set[str]:
+    if not specs:
+        return set()
+    if isinstance(specs, set):
+        items = [str(x).strip() for x in specs if str(x).strip()]
+    elif isinstance(specs, str):
+        items = [x.strip() for x in specs.split(",") if x.strip()]
+    else:
+        items = [str(x).strip() for x in specs if str(x).strip()]
+    canon_map = {k.lower(): k for k in WORKING_SHIFTS}
+    out: set[str] = set()
+    for item in items:
+        key = item.lower()
+        if key not in canon_map:
+            raise ValueError(f"Unknown shift '{item}' in --avoid-shifts. Valid: {', '.join(sorted(WORKING_SHIFTS))}")
+        code = canon_map[key]
+        out.add(code)
+        if code in {"Night", "Sleeping"}:
+            out.add("Night")
+            out.add("Sleeping")
+    return out
+
+
 def _clone_roster_with_unavailable(
     roster: RosterData,
     staff_name: str,
@@ -1395,7 +1538,7 @@ def verify_swap_option(
                 if after_sh not in SHIFT_HOURS:
                     failures.append(f"invalid_shift:{after_sh}")
                 if after_sh == "9-9":
-                    if row.dt.weekday() < 5 or before_sh not in {"9-1", "1-9"}:
+                    if row.dt.weekday() < 5 or before_sh not in {"9-1", "1-9", "Off"}:
                         failures.append(f"illegal_9_9_merge:{st}@{row.dt.isoformat()}(from={before_sh})")
                 h_before = shift_hours(before_sh, is_ph, is_sat_ph_sun)
                 h_after = shift_hours(after_sh, is_ph, is_sat_ph_sun)
@@ -1441,6 +1584,105 @@ def verify_swap_option(
     ]
 
 
+def verify_custom_swap(
+    roster: RosterData,
+    orig_staff: str,
+    partner_staff: str,
+    legs: list[tuple[date, str, str]],
+    today: date | None = None,
+    unavailable: list[str] | str | set[date] | None = None,
+) -> dict:
+    """Verify any custom multi-day equal-hour swap between two staff members via verify_swap_option()."""
+    orig_canon = roster.resolve_staff(orig_staff)
+    if orig_canon is None:
+        raise ValueError(f"Unknown staff '{orig_staff}'. Known staff: {', '.join(roster.staff)}")
+    partner_canon = roster.resolve_staff(partner_staff)
+    if partner_canon is None:
+        raise ValueError(f"Unknown staff '{partner_staff}'. Known staff: {', '.join(roster.staff)}")
+    if orig_canon == partner_canon:
+        raise ValueError("Original staff and partner staff must be different people.")
+    if not legs:
+        raise ValueError("At least one swap leg (date, orig_after, partner_after) is required.")
+
+    valid_shifts = WORKING_SHIFTS | {"Off"}
+    canon_shift_map = {s.lower(): s for s in valid_shifts}
+    normalized_legs: list[tuple[date, str, str]] = []
+    for dt, orig_after, partner_after in legs:
+        if dt not in roster.schedule:
+            raise ValueError(f"Date {dt.isoformat()} is not in this roster workbook ({roster.year}).")
+        oa_key = orig_after.strip().lower()
+        pa_key = partner_after.strip().lower()
+        if oa_key not in canon_shift_map:
+            raise ValueError(f"Invalid shift '{orig_after}'. Valid: {', '.join(sorted(valid_shifts))}")
+        if pa_key not in canon_shift_map:
+            raise ValueError(f"Invalid shift '{partner_after}'. Valid: {', '.join(sorted(valid_shifts))}")
+        normalized_legs.append((dt, canon_shift_map[oa_key], canon_shift_map[pa_key]))
+
+    normalized_legs.sort(key=lambda x: x[0])
+    eff_today = today or date.today()
+    keep_dates = {
+        dt
+        for dt, oa, _ in normalized_legs
+        if oa in {"Off", "9-5"} and roster.schedule[dt][orig_canon].shift not in {"Off", "9-5"}
+    }
+    blocked_dates = unavailable if isinstance(unavailable, set) else parse_unavailable_dates(unavailable)
+    work_roster = _clone_roster_with_unavailable(roster, orig_canon, blocked_dates, keep_dates)
+
+    form = _build_form(work_roster, orig_canon, partner_canon, normalized_legs)
+    opt = SwapOption(
+        level=1,
+        category="custom_equal_hour",
+        score=0.0,
+        partners=[partner_canon],
+        forms=[form],
+        summary=f"Custom swap between {orig_canon} and {partner_canon} across {len(normalized_legs)} date(s).",
+        consecutive_ok=False,
+    )
+    passed, checks_or_failures = verify_swap_option(work_roster, opt, eff_today)
+
+    consecutive_notes: list[str] = []
+    sr_reminders: list[str] = []
+    if passed:
+        orig_ov = {dt: oa for dt, oa, _ in normalized_legs}
+        partner_ov = {dt: pa for dt, _, pa in normalized_legs}
+        _, n1, s1 = check_consecutive_days(work_roster, orig_canon, orig_ov, list(orig_ov.keys()))
+        _, n2, s2 = check_consecutive_days(work_roster, partner_canon, partner_ov, list(partner_ov.keys()))
+        consecutive_notes = n1 + n2
+        sr_reminders = s1 + s2
+
+    return {
+        "verified": passed,
+        "checks": checks_or_failures if passed else [],
+        "failures": [] if passed else checks_or_failures,
+        "orig_staff": orig_canon,
+        "partner_staff": partner_canon,
+        "today": eff_today.isoformat(),
+        "orig_total_before": form.orig_total_before,
+        "orig_total_after": form.orig_total_after,
+        "partner_total_before": form.partner_total_before,
+        "partner_total_after": form.partner_total_after,
+        "hours_balanced": form.hours_balanced,
+        "consecutive_notes": consecutive_notes,
+        "sr_reminders": sr_reminders,
+        "form_markdown": format_swap_form_md(form, passed) if passed else "",
+        "rows": [
+            {
+                "date": r.dt.isoformat(),
+                "dow": r.dt.strftime("%a"),
+                "orig_staff": r.orig_staff,
+                "orig_before": r.orig_before,
+                "orig_after": r.orig_after,
+                "orig_hours": r.orig_hours,
+                "partner_staff": r.partner_staff,
+                "partner_before": r.partner_before,
+                "partner_after": r.partner_after,
+                "partner_hours": r.partner_hours,
+            }
+            for r in form.rows
+        ],
+    }
+
+
 def find_swaps(
     roster: RosterData,
     staff_name: str,
@@ -1449,6 +1691,8 @@ def find_swaps(
     prefer: list[str] | None = None,
     avoid: list[str] | None = None,
     unavailable: list[str] | str | set[date] | None = None,
+    avoid_months: list[str] | str | set[int] | set[tuple[int, int]] | None = None,
+    avoid_shifts: list[str] | str | set[str] | None = None,
     window_days: int | None = None,
     top_n: int = 10,
 ) -> dict:
@@ -1471,6 +1715,8 @@ def find_swaps(
         keep_dates.add(target_date - timedelta(days=1))
 
     blocked_dates = unavailable if isinstance(unavailable, set) else parse_unavailable_dates(unavailable)
+    blocked_months = parse_avoid_months(avoid_months, roster.year)
+    blocked_shifts = parse_avoid_shifts(avoid_shifts)
     work_roster = _clone_roster_with_unavailable(roster, canon, blocked_dates, keep_dates)
 
     assign = work_roster.schedule[target_date][canon]
@@ -1488,6 +1734,8 @@ def find_swaps(
         "is_sat_ph_sunday": is_sat_ph_sun,
         "leave_slots_on_date": work_roster.leave_slots.get(target_date, []),
         "unavailable_dates_count": len(blocked_dates),
+        "avoid_months": sorted(f"{yr:04d}-{mo:02d}" for yr, mo in blocked_months),
+        "avoid_shifts": sorted(blocked_shifts),
         "today": eff_today.isoformat(),
         "options": [],
         "notice": "",
@@ -1515,7 +1763,9 @@ def find_swaps(
     search_end = target_date + timedelta(days=window_days)
     candidate_dates = sorted(
         d for d in work_roster.schedule
-        if search_start <= d <= search_end and d >= eff_today
+        if search_start <= d <= search_end
+        and d >= eff_today
+        and (d.year, d.month) not in blocked_months
     )
     candidates = [s for s in work_roster.staff if s not in avoid_set]
 
@@ -1547,8 +1797,21 @@ def find_swaps(
             _solve_weekend_shift(work_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set)
         )
 
+    def _matches_user_filters(opt: SwapOption) -> bool:
+        for form in opt.forms:
+            for row in form.rows:
+                if row.orig_staff != canon:
+                    continue
+                if row.dt not in keep_dates and (row.dt.year, row.dt.month) in blocked_months:
+                    return False
+                if row.orig_after in blocked_shifts:
+                    return False
+        return True
+
     verified_options: list[SwapOption] = []
     for opt in options:
+        if not _matches_user_filters(opt):
+            continue
         passed, checks = verify_swap_option(work_roster, opt, eff_today)
         if passed:
             opt.verified = True
@@ -2324,6 +2587,8 @@ def cmd_find(args: argparse.Namespace) -> int:
         prefer=prefer,
         avoid=avoid,
         unavailable=args.unavailable,
+        avoid_months=args.avoid_months,
+        avoid_shifts=args.avoid_shifts,
         window_days=args.window,
         top_n=args.top,
     )
@@ -2408,6 +2673,47 @@ def cmd_find(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_leg_spec(spec: str) -> tuple[date, str, str]:
+    parts = [p.strip() for p in spec.split(":")]
+    if len(parts) != 3 or not all(parts):
+        raise ValueError(f"Invalid --leg '{spec}'. Expected DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5).")
+    return _parse_user_date(parts[0]), parts[1], parts[2]
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    roster = parse_roster_xlsx(_resolve_xlsx(args))
+    today = _parse_user_date(args.today) if args.today else date.today()
+    legs = [_parse_leg_spec(raw) for raw in args.leg]
+    res = verify_custom_swap(
+        roster=roster,
+        orig_staff=args.orig,
+        partner_staff=args.partner,
+        legs=legs,
+        today=today,
+        unavailable=args.unavailable,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["verified"] else 1
+
+    status = "VERIFIED" if res["verified"] else "REJECTED"
+    print(f"Custom Swap Verification: {status} ({res['orig_staff']} <-> {res['partner_staff']})")
+    if res["verified"]:
+        print("Checks passed: " + ", ".join(res["checks"]))
+        for nt in res["consecutive_notes"]:
+            print(f"  [Rest/Streak Check] {nt}")
+        for sr in res["sr_reminders"]:
+            print(f"  [SR Reminder] {sr}")
+        print()
+        print(res["form_markdown"])
+        return 0
+
+    print("Failures:")
+    for fail in res["failures"]:
+        print(f"  - {fail}")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Staff Duty Swap Solver (zero-dependency stdlib)")
     p.add_argument("--data-dir", default=str(DEFAULT_DATA_DIR), help="Directory for saved roster and config")
@@ -2439,10 +2745,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_find.add_argument("--prefer", help="Comma-separated preferred colleagues to boost")
     sp_find.add_argument("--avoid", help="Comma-separated colleagues to exclude")
     sp_find.add_argument("--unavailable", help="Comma-separated planned AL/unavailable dates or ranges (e.g. 2027-01-23..2027-01-31,2027-02-05..2027-02-28)")
+    sp_find.add_argument("--avoid-months", help="Comma-separated months to skip for payback shifts (e.g. 2,3 or 2027-02,Mar)")
+    sp_find.add_argument("--avoid-shifts", help="Comma-separated shift codes you prefer not to take in return (e.g. Night,1-9,9-6)")
     sp_find.add_argument("--window", type=int, help="Search window in days (default: 35 weekday, 90 weekend/night)")
     sp_find.add_argument("--top", type=int, default=8, help="Max options to return")
     sp_find.add_argument("--json", action="store_true", help="Output structured JSON")
     sp_find.set_defaults(func=cmd_find)
+
+    sp_ver = sub.add_parser("verify", help="Verify any custom equal-hour swap combination and output its Swap Form")
+    sp_ver.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
+    sp_ver.add_argument("--orig", required=True, help="Original staff name or alias")
+    sp_ver.add_argument("--partner", required=True, help="Partner staff name or alias")
+    sp_ver.add_argument("--leg", required=True, action="append", help="Repeatable swap leg: DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5)")
+    sp_ver.add_argument("--today", help="Reference 'today' date to forbid past swaps (YYYY-MM-DD)")
+    sp_ver.add_argument("--unavailable", help="Comma-separated planned AL/unavailable dates or ranges for original staff")
+    sp_ver.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_ver.set_defaults(func=cmd_verify)
 
     return p
 
