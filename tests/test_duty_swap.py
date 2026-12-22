@@ -1,0 +1,586 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import zipfile
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / "skills" / "duty-swap" / "scripts"
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import duty_swap as ds  # noqa: E402
+
+
+def _make_roster(
+    staff: list[str],
+    start: date,
+    num_days: int,
+    ph_dates: set[date] | None = None,
+    overrides: dict[tuple[date, str], str] | None = None,
+    leave_slots: dict[date, list[str]] | None = None,
+) -> ds.RosterData:
+    ph_dates = ph_dates or set()
+    overrides = overrides or {}
+    schedule: dict[date, dict[str, ds.DayAssignment]] = {}
+    for i in range(num_days):
+        d = start + timedelta(days=i)
+        is_ph = d in ph_dates
+        is_wkday = d.weekday() < 5
+        default_sh = "9-5" if (is_wkday and not is_ph) else "Off"
+        day_map: dict[str, ds.DayAssignment] = {}
+        for s in staff:
+            sh = overrides.get((d, s), default_sh)
+            day_map[s] = ds.DayAssignment(shift=sh, is_ph=is_ph)
+        schedule[d] = day_map
+    return ds.RosterData(
+        year=start.year,
+        source_file="<memory>",
+        staff=sorted(staff),
+        aliases=ds._build_aliases(staff),
+        ph_dates=ph_dates,
+        schedule=schedule,
+        leave_slots=leave_slots or {},
+        strike_audit={},
+    )
+
+
+def _build_minimal_xlsx(path: Path) -> None:
+    entries: list[tuple[str, str]] = [
+        ("Name", "<si><t>Name</t></si>"),
+        ("Alice", "<si><t>Alice</t></si>"),
+        ("Bob", "<si><t>Bob</t></si>"),
+        ("Mei Ling", "<si><t>Mei Ling</t></si>"),
+        ("Kai Ho", "<si><t>Kai Ho</t></si>"),
+        ("Sleeping", "<si><t>Sleeping</t></si>"),
+        ("9-6", "<si><t>9-6</t></si>"),
+        ("1-9", "<si><t>1-9</t></si>"),
+        ("Night", "<si><t>Night</t></si>"),
+        ("10-6", "<si><t>10-6</t></si>"),
+        ("PMH", "<si><t>PMH</t></si>"),
+        ("9-5", "<si><t>9-5</t></si>"),
+        ("9-1", "<si><t>9-1</t></si>"),
+        ("Day Off", "<si><t>Day Off</t></si>"),
+        ("struck_alice_ml", "<si><r><rPr><strike/></rPr><t>Alice</t></r><r><t> ML</t></r></si>"),
+        ("KH", "<si><t>KH</t></si>"),
+        ("MEETING", "<si><t>MEETING, S/L AND TRAINING</t></si>"),
+        ("Bob am FU", "<si><t>Bob am FU</t></si>"),
+    ]
+    idx = {key: i for i, (key, _) in enumerate(entries)}
+
+    def sc(ref: str, key: str, struck: bool = False) -> str:
+        s_attr = ' s="1"' if struck else ""
+        return f'<c r="{ref}" t="s"{s_attr}><v>{idx[key]}</v></c>'
+
+    def nc(ref: str, num: int) -> str:
+        return f'<c r="{ref}"><v>{num}</v></c>'
+
+    shared_strings_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{len(entries)}" uniqueCount="{len(entries)}">\n'
+        + "\n".join(f"  {xml}" for _, xml in entries)
+        + "\n</sst>"
+    )
+
+    styles_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><name val="Calibri"/></font>
+    <font><strike/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="2">
+    <xf fontId="0" fillId="0" borderId="0"/>
+    <xf fontId="1" fillId="0" borderId="0"/>
+  </cellXfs>
+</styleSheet>"""
+
+    wb_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Balance" sheetId="1" r:id="rId1"/>
+    <sheet name="Jan27" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"""
+
+    rels_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"""
+
+    balance_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1">{sc("A1", "Name")}</row>'
+        f'<row r="2">{sc("A2", "Alice")}</row>'
+        f'<row r="3">{sc("A3", "Bob")}</row>'
+        f'<row r="4">{sc("A4", "Mei Ling")}</row>'
+        f'<row r="5">{sc("A5", "Kai Ho")}</row>'
+        "</sheetData></worksheet>"
+    )
+
+    jan_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="4">{nc("Y4", 1)}{nc("AD4", 2)}</row>'
+        f'<row r="7">{sc("Y7", "Sleeping")}</row>'
+        f'<row r="10">{sc("Y10", "9-5")}{sc("AD10", "Sleeping")}{sc("AE10", "9-5")}</row>'
+        f'<row r="11">{sc("Y11", "struck_alice_ml")}{sc("AE11", "KH")}</row>'
+        f'<row r="23">{nc("A23", 99)}{nc("E23", 4)}{nc("J23", 5)}</row>'
+        f'<row r="24">{sc("A24", "Sleeping")}{sc("E24", "Alice")}</row>'
+        f'<row r="30">{sc("E30", "Sleeping")}{sc("F30", "9-6")}{sc("G30", "1-9")}{sc("H30", "Night")}{sc("J30", "Sleeping")}</row>'
+        f'<row r="31">{sc("F31", "Bob", struck=True)}</row>'
+        f'<row r="32">{sc("F32", "KH")}</row>'
+        f'<row r="33">{sc("E33", "PMH")}{sc("G33", "10-6")}</row>'
+        f'<row r="34">{sc("E34", "Bob")}{sc("G34", "Mei Ling")}</row>'
+        f'<row r="37">{sc("E37", "MEETING")}</row>'
+        f'<row r="38">{sc("E38", "Bob am FU")}</row>'
+        "</sheetData></worksheet>"
+    )
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("xl/sharedStrings.xml", shared_strings_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/workbook.xml", wb_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", balance_xml)
+        zf.writestr("xl/worksheets/sheet2.xml", jan_xml)
+
+
+class TestOOXMLParser(unittest.TestCase):
+    def test_strikethrough_overflow_ph_aliases_and_typo_healing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "test_2027.xlsx"
+            _build_minimal_xlsx(xlsx)
+            roster = ds.parse_roster_xlsx(xlsx)
+
+            self.assertEqual(roster.year, 2027)
+            self.assertIn(date(2027, 1, 1), roster.ph_dates)
+            self.assertEqual(roster.schedule[date(2027, 1, 1)]["Mei Ling"].shift, "9-5")
+            self.assertEqual(roster.schedule[date(2027, 1, 1)]["Mei Ling"].hours, 0.0)
+            self.assertEqual(roster.schedule[date(2027, 1, 1)]["Alice"].shift, "Off")
+
+            self.assertIn(date(2027, 1, 3), roster.schedule)
+
+            mon4 = roster.schedule[date(2027, 1, 4)]
+            self.assertEqual(mon4["Alice"].shift, "AL")
+            self.assertEqual(mon4["Kai Ho"].shift, "9-6")
+            self.assertEqual(mon4["Mei Ling"].shift, "10-6")
+            self.assertFalse(mon4["Bob"].is_available_for_work)
+            self.assertEqual(mon4["Bob"].shift, "9-5")
+
+            sat2 = roster.schedule[date(2027, 1, 2)]
+            self.assertEqual(sat2["Kai Ho"].shift, "9-5")
+            self.assertEqual(sat2["Alice"].shift, "Off")
+
+
+class TestSwapRulesAndSolver(unittest.TestCase):
+    def test_already_regular_day_9_5_needs_no_swap(self) -> None:
+        roster = _make_roster(["Alice", "Bob"], date(2027, 1, 4), 14, leave_slots={date(2027, 1, 4): ["Chris", "Jordan"]})
+        res = ds.find_swaps(roster, "Alice", date(2027, 1, 4), today=date(2027, 1, 1))
+        self.assertIn("no shift swap is needed", res["notice"].lower())
+        self.assertEqual(res["leave_slots_on_date"], ["Chris", "Jordan"])
+
+    def test_10_6_same_day_direct_no_payback(self) -> None:
+        d = date(2027, 1, 4)
+        roster = _make_roster(["Alice", "Bob"], date(2027, 1, 1), 20, overrides={(d, "Alice"): "10-6"})
+        res = ds.find_swaps(roster, "Alice", d, today=date(2027, 1, 1))
+        self.assertTrue(res["options"])
+        opt = res["options"][0]
+        self.assertEqual(opt.level, 1)
+        self.assertEqual(opt.category, "same_day_direct")
+        self.assertFalse(opt.is_favor)
+        self.assertEqual(len(opt.forms[0].rows), 1)
+        self.assertTrue(opt.forms[0].hours_balanced)
+
+    def test_9_6_strict_9h_weekday_only(self) -> None:
+        d1 = date(2027, 1, 4)
+        d2 = date(2027, 1, 6)
+        roster = _make_roster(
+            ["Alice", "Bob", "Carol"],
+            date(2027, 1, 1),
+            20,
+            overrides={(d1, "Alice"): "9-6", (d2, "Bob"): "9-6"},
+        )
+        res = ds.find_swaps(roster, "Alice", d1, today=date(2027, 1, 1))
+        self.assertTrue(res["options"])
+        for opt in res["options"]:
+            self.assertEqual(opt.partners, ["Bob"])
+            self.assertEqual(opt.category, "reciprocal_same_shift")
+            self.assertEqual(opt.forms[0].orig_total_before, 17.0)
+            self.assertEqual(opt.forms[0].orig_total_after, 17.0)
+
+    def test_fri_night_sat_sleep_12h_direct_combo_with_fri_9_5_sat_9_1(self) -> None:
+        fri = date(2027, 1, 8)
+        sat = date(2027, 1, 9)
+        roster = _make_roster(
+            ["Alice", "Bob"],
+            date(2027, 1, 1),
+            25,
+            overrides={
+                (fri, "Alice"): "Night",
+                (sat, "Alice"): "Sleeping",
+                (fri, "Bob"): "9-5",
+                (sat, "Bob"): "9-1",
+            },
+        )
+        res = ds.find_swaps(roster, "Alice", sat, today=date(2027, 1, 1))
+        self.assertEqual(res["coupled_block"], [fri.isoformat(), sat.isoformat()])
+        combo = [o for o in res["options"] if o.category == "equal_hour_night_combo"]
+        self.assertEqual(len(combo), 1)
+        form = combo[0].forms[0]
+        self.assertEqual(form.orig_total_before, 12.0)
+        self.assertEqual(form.orig_total_after, 12.0)
+        self.assertEqual(form.partner_total_before, 12.0)
+        self.assertEqual(form.partner_total_after, 12.0)
+
+    def test_cross_ph_night_3h_matches_only_3h_pattern(self) -> None:
+        roster = _make_roster(
+            ["Alice", "Bob", "Carol"],
+            date(2027, 1, 1),
+            25,
+            ph_dates={date(2027, 1, 9), date(2027, 1, 12)},
+            overrides={
+                (date(2027, 1, 8), "Alice"): "Night",
+                (date(2027, 1, 9), "Alice"): "Sleeping",
+                (date(2027, 1, 11), "Bob"): "Night",
+                (date(2027, 1, 12), "Bob"): "Sleeping",
+                (date(2027, 1, 13), "Carol"): "Night",
+                (date(2027, 1, 14), "Carol"): "Sleeping",
+            },
+        )
+        res = ds.find_swaps(roster, "Alice", date(2027, 1, 8), today=date(2027, 1, 1))
+        self.assertTrue(res["options"])
+        self.assertTrue(all(o.partners == ["Bob"] for o in res["options"]))
+
+    def test_ph_0h_giveaway_is_level_0(self) -> None:
+        ph = date(2027, 1, 1)
+        roster = _make_roster(["Alice", "Bob"], date(2027, 1, 1), 14, ph_dates={ph}, overrides={(ph, "Alice"): "9-5"})
+        res = ds.find_swaps(roster, "Alice", ph, today=date(2027, 1, 1))
+        self.assertEqual(res["options"][0].level, 0)
+        self.assertEqual(res["options"][0].category, "ph_giveaway")
+
+    def test_weekend_2for1_and_9_9_merge(self) -> None:
+        sat1 = date(2027, 1, 9)
+        sat2 = date(2027, 1, 16)
+        sun2 = date(2027, 1, 17)
+        sat3 = date(2027, 1, 23)
+        roster = _make_roster(
+            ["Alice", "Bob", "Carol"],
+            date(2027, 1, 1),
+            35,
+            overrides={
+                (sat1, "Alice"): "1-9",
+                (sat2, "Bob"): "9-1",
+                (sat3, "Bob"): "9-1",
+                (sat1, "Carol"): "9-1",
+                (sun2, "Carol"): "9-5",
+            },
+        )
+        res = ds.find_swaps(roster, "Alice", sat1, today=date(2027, 1, 1))
+        cats = {o.category for o in res["options"]}
+        self.assertIn("weekend_2for1", cats)
+        self.assertIn("weekend_merge_9_9", cats)
+
+    def test_consecutive_7_days_mon_to_sun_rejected(self) -> None:
+        roster = _make_roster(["Alice"], date(2027, 1, 1), 30)
+        ok, _, _ = ds.check_consecutive_days(
+            roster, "Alice", {date(2027, 1, 9): "9-5", date(2027, 1, 10): "9-5"}, [date(2027, 1, 9)]
+        )
+        self.assertFalse(ok)
+
+    def test_consecutive_7_days_sun_to_sat_exception_allowed(self) -> None:
+        roster = _make_roster(["Alice"], date(2027, 1, 1), 30)
+        ok, notes, _ = ds.check_consecutive_days(
+            roster, "Alice", {date(2027, 1, 10): "9-5", date(2027, 1, 16): "9-1"}, [date(2027, 1, 10)]
+        )
+        self.assertTrue(ok)
+        self.assertTrue(any("Sun–Sat" in n for n in notes))
+
+    def test_consecutive_sat_sun_night_block_emits_sr_reminder_without_double_rest(self) -> None:
+        roster = _make_roster(["Alice"], date(2027, 1, 1), 30)
+        ok, notes, srs = ds.check_consecutive_days(
+            roster,
+            "Alice",
+            {date(2027, 1, 9): "Night", date(2027, 1, 10): "Sleeping", date(2027, 1, 16): "9-1"},
+            [date(2027, 1, 9)],
+        )
+        self.assertTrue(ok)
+        self.assertTrue(any("Sat–Sun Night Block" in n for n in notes))
+        self.assertTrue(any("SR" in s for s in srs))
+
+    def test_consecutive_sat_sun_night_block_no_reminder_with_double_rest(self) -> None:
+        roster = _make_roster(["Alice"], date(2027, 1, 1), 30)
+        ok, _, srs = ds.check_consecutive_days(
+            roster,
+            "Alice",
+            {date(2027, 1, 9): "Night", date(2027, 1, 10): "Sleeping"},
+            [date(2027, 1, 9)],
+        )
+        self.assertTrue(ok)
+        self.assertEqual(srs, [])
+
+    def test_level_2_two_step_chain_when_preferred_colleague_busy(self) -> None:
+        d1 = date(2027, 1, 4)
+        d2 = date(2027, 1, 11)
+        roster = _make_roster(
+            ["Alice", "Bob", "Carol"],
+            date(2027, 1, 1),
+            20,
+            overrides={
+                (d1, "Alice"): "9-6",
+                (d1, "Bob"): "10-6",
+                (d2, "Bob"): "9-6",
+            },
+        )
+        res = ds.find_swaps(roster, "Alice", d1, today=date(2027, 1, 1), prefer=["Bob"])
+        l2 = [o for o in res["options"] if o.level == 2]
+        self.assertEqual(len(l2), 1)
+        self.assertEqual(len(l2[0].forms), 2)
+        self.assertEqual(l2[0].partners, ["Carol", "Bob"])
+
+    def test_no_past_dates_and_avoid_filter(self) -> None:
+        d1 = date(2027, 1, 11)
+        d_past = date(2027, 1, 4)
+        d_future = date(2027, 1, 18)
+        roster = _make_roster(
+            ["Alice", "Bob", "Carol"],
+            date(2027, 1, 1),
+            25,
+            overrides={
+                (d1, "Alice"): "9-6",
+                (d_past, "Bob"): "9-6",
+                (d_future, "Carol"): "9-6",
+            },
+        )
+        res = ds.find_swaps(roster, "Alice", d1, today=date(2027, 1, 10), avoid=["Carol"])
+        self.assertEqual(res["options"], [])
+
+    def test_cli_setup_import_status_and_find_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "state"
+            xlsx = Path(tmp) / "Leave_Relief_Shift_Calendar_2027.xlsx"
+            _build_minimal_xlsx(xlsx)
+
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = buf
+                self.assertEqual(ds.main(["--data-dir", str(data_dir), "setup", "--staff", "Mei Ling", "--lang", "yue"]), 0)
+                setup_out = json.loads(buf.getvalue())
+                self.assertEqual(setup_out["status"], "ok")
+
+                buf.seek(0)
+                buf.truncate(0)
+                self.assertEqual(ds.main(["--data-dir", str(data_dir), "import", str(xlsx)]), 0)
+                imp_out = json.loads(buf.getvalue())
+                self.assertEqual(imp_out["status"], "imported")
+                self.assertEqual(imp_out["year"], 2027)
+
+                buf.seek(0)
+                buf.truncate(0)
+                self.assertEqual(
+                    ds.main(["--data-dir", str(data_dir), "find", "--staff", "ML", "--date", "01/01/2027", "--today", "2027-01-01", "--json"]),
+                    0,
+                )
+                find_out = json.loads(buf.getvalue())
+                self.assertEqual(find_out["staff"], "Mei Ling")
+                self.assertEqual(find_out["options"][0]["level"], 0)
+            finally:
+                sys.stdout = old_stdout
+
+
+    def test_ooxml_cell_strike_inherited_by_run_without_rpr(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx = Path(tmp) / "strike_inherit_2027.xlsx"
+            shared_strings_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="10" uniqueCount="10">
+  <si><t>Name</t></si>
+  <si><t>Alice</t></si>
+  <si><t>Daniel</t></si>
+  <si><t>Sleeping</t></si>
+  <si><t>9-5</t></si>
+  <si><t>1-9</t></si>
+  <si><t>Night</t></si>
+  <si><t>9-1</t></si>
+  <si><t>Day Off</t></si>
+  <si><r><t>Alice</t></r><r><rPr><sz val="11"/></rPr><t xml:space="preserve"> Daniel</t></r></si>
+</sst>"""
+            styles_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><name val="Arial"/></font>
+    <font><strike/><name val="Arial"/></font>
+  </fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="2">
+    <xf fontId="0" fillId="0" borderId="0"/>
+    <xf fontId="1" fillId="0" borderId="0"/>
+  </cellXfs>
+</styleSheet>"""
+            wb_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Balance" sheetId="1" r:id="rId1"/>
+    <sheet name="Mar27" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"""
+            rels_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"""
+            bal_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="1"><c r="A1" t="s"><v>0</v></c></row>
+  <row r="2"><c r="A2" t="s"><v>1</v></c></row>
+  <row r="3"><c r="A3" t="s"><v>2</v></c></row>
+</sheetData></worksheet>"""
+            mar_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+  <row r="42"><c r="AD42"><v>20</v></c></row>
+  <row r="48"><c r="AD48" t="s"><v>3</v></c><c r="AE48" t="s"><v>4</v></c><c r="AF48" t="s"><v>5</v></c><c r="AG48" t="s"><v>6</v></c></row>
+  <row r="51"><c r="AD51" t="s"><v>7</v></c></row>
+  <row r="52"><c r="AF52" t="s" s="1"><v>9</v></c></row>
+  <row r="56"><c r="AD56" t="s"><v>8</v></c></row>
+</sheetData></worksheet>"""
+            with zipfile.ZipFile(xlsx, "w") as zf:
+                zf.writestr("xl/sharedStrings.xml", shared_strings_xml)
+                zf.writestr("xl/styles.xml", styles_xml)
+                zf.writestr("xl/workbook.xml", wb_xml)
+                zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+                zf.writestr("xl/worksheets/sheet1.xml", bal_xml)
+                zf.writestr("xl/worksheets/sheet2.xml", mar_xml)
+
+            roster = ds.parse_roster_xlsx(xlsx)
+            sat20 = roster.schedule[date(2027, 3, 20)]
+            self.assertEqual(sat20["Daniel"].shift, "9-1")
+            self.assertEqual(sat20["Alice"].shift, "Off")
+            self.assertIn("Alice", roster.strike_audit[date(2027, 3, 20)])
+
+    def test_weekly_true_rest_day_blocks_sun_when_sat_is_ala_or_working(self) -> None:
+        roster = _make_roster(
+            ["Daniel"],
+            date(2027, 1, 18),
+            14,
+            overrides={(date(2027, 1, 23), "Daniel"): "ALA"},
+        )
+        ok, msgs, _ = ds.check_consecutive_days(
+            roster, "Daniel", {date(2027, 1, 24): "9-1"}, [date(2027, 1, 24)]
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("0 true Rest Days" in m for m in msgs))
+
+    def test_sat_ph_sunday_counts_zero_hours_and_cannot_balance_regular_sunday(self) -> None:
+        sat_ph = date(2027, 2, 6)
+        sun_after_ph = date(2027, 2, 7)
+        reg_sun = date(2027, 1, 31)
+        roster = _make_roster(
+            ["Daniel", "Bob"],
+            date(2027, 1, 25),
+            21,
+            ph_dates={sat_ph},
+            overrides={
+                (reg_sun, "Daniel"): "9-5",
+                (sun_after_ph, "Bob"): "9-5",
+            },
+        )
+        roster.sat_ph_sundays.add(sun_after_ph)
+        for assign in roster.schedule[sun_after_ph].values():
+            assign.is_sat_ph_sunday = True
+
+        self.assertEqual(roster.schedule[sun_after_ph]["Bob"].hours, 0.0)
+        res = ds.find_swaps(roster, "Daniel", reg_sun, today=date(2027, 1, 25))
+        self.assertEqual(res["options"], [])
+
+    def test_sr_week_requires_double_rest_unless_spare_day_off_within_30d_forward(self) -> None:
+        overrides_no_spare = {
+            (date(2027, 4, 10), "Daniel"): "Night",
+            (date(2027, 4, 11), "Daniel"): "Sleeping",
+            (date(2027, 4, 17), "Daniel"): "SR",
+            (date(2027, 4, 24), "Daniel"): "9-1",
+            (date(2027, 5, 1), "Daniel"): "9-1",
+            (date(2027, 5, 8), "Daniel"): "1-9",
+        }
+        roster_no_spare = _make_roster(["Daniel"], date(2027, 4, 5), 42, overrides=overrides_no_spare)
+        ok_no, msgs_no, _ = ds.check_consecutive_days(
+            roster_no_spare, "Daniel", {date(2027, 4, 18): "9-1"}, [date(2027, 4, 18)]
+        )
+        self.assertFalse(ok_no)
+        self.assertTrue(any("no spare Day Off exists" in m for m in msgs_no))
+
+        overrides_with_spare = dict(overrides_no_spare)
+        del overrides_with_spare[(date(2027, 4, 24), "Daniel")]
+        roster_spare = _make_roster(["Daniel"], date(2027, 4, 5), 42, overrides=overrides_with_spare)
+        ok_yes, notes_yes, _ = ds.check_consecutive_days(
+            roster_spare, "Daniel", {date(2027, 4, 18): "9-1"}, [date(2027, 4, 18)]
+        )
+        self.assertTrue(ok_yes)
+        self.assertTrue(any("relocate" in n for n in notes_yes))
+
+    def test_unavailable_ranges_and_independent_verify_counter_check(self) -> None:
+        d1 = date(2027, 1, 31)
+        d_blocked = date(2027, 2, 14)
+        d_open = date(2027, 3, 7)
+        roster = _make_roster(
+            ["Daniel", "Bob"],
+            date(2027, 1, 25),
+            60,
+            overrides={
+                (d1, "Daniel"): "9-5",
+                (d_blocked, "Bob"): "9-5",
+                (d_open, "Bob"): "9-5",
+            },
+        )
+        res = ds.find_swaps(
+            roster,
+            "Daniel",
+            d1,
+            today=date(2027, 1, 25),
+            unavailable="2027-02-05..2027-02-28",
+        )
+        self.assertEqual(len(res["options"]), 1)
+        opt = res["options"][0]
+        self.assertTrue(opt.verified)
+        self.assertIn("weekly_true_rest_day_ok", opt.verification_checks)
+        self.assertEqual([r.dt for r in opt.forms[0].rows], [d1, d_open])
+
+        bad_form = ds.SwapForm(
+            orig_staff="Daniel",
+            partner_staff="Bob",
+            rows=[ds.SwapRow(d1, "Daniel", "9-5", "Off", 8.0, "Bob", "Off", "9-5", 0.0)],
+            orig_total_before=8.0, orig_total_after=0.0,
+            partner_total_before=0.0, partner_total_after=8.0,
+            hours_balanced=False,
+        )
+        bad_opt = ds.SwapOption(1, "tampered", 50.0, ["Bob"], [bad_form], "bad", True)
+        passed, reasons = ds.verify_swap_option(roster, bad_opt, date(2027, 1, 25))
+        self.assertFalse(passed)
+        self.assertTrue(any("unbalanced_hours" in r for r in reasons))
+
+
+class TestPackagingSync(unittest.TestCase):
+    def test_gemini_gem_pack_matches_skill_sources(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        self.assertEqual(
+            (repo / "skills/duty-swap/scripts/duty_swap.py").read_text(encoding="utf-8"),
+            (repo / "gemini-gem/duty_swap.py").read_text(encoding="utf-8"),
+            "gemini-gem/duty_swap.py drifted from skills/duty-swap/scripts/duty_swap.py",
+        )
+        self.assertEqual(
+            (repo / "skills/duty-swap/references/swap-rules.md").read_text(encoding="utf-8"),
+            (repo / "gemini-gem/SWAP_RULES.md").read_text(encoding="utf-8"),
+            "gemini-gem/SWAP_RULES.md drifted from skills/duty-swap/references/swap-rules.md",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

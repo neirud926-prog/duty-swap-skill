@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.xlsx
+*.xls
+.duty-swap/
+.DS_Store
