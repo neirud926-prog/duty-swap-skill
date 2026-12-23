@@ -1524,6 +1524,115 @@ class TestNewCliCommands(unittest.TestCase):
             self.assertEqual(clr_data["status"], "cleared_partner_roster")
 
 
+class TestCodeReviewRegressions(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        try:
+            sys.stdout = buf
+            rc = ds.main(argv)
+        finally:
+            sys.stdout = old_stdout
+        return rc, json.loads(buf.getvalue())
+
+    def test_parse_leg_spec_and_cli_verify_lock_with_9_636pm(self) -> None:
+        self.assertEqual(ds._parse_leg_spec("2027-01-04:9-5:9-6:36pm"), (date(2027, 1, 4), "9-5", "9-6:36pm"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36pm:9-5"), (date(2027, 1, 5), "9-6:36pm", "9-5"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36:9-5"), (date(2027, 1, 5), "9-6:36pm", "9-5"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36pm:9-6:36pm"), (date(2027, 1, 5), "9-6:36pm", "9-6:36pm"))
+        with self.assertRaises(ValueError):
+            ds._parse_leg_spec("invalid_leg")
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_b = Path(td) / "roster_b.xlsx"
+            data_dir = Path(td) / "data"
+            _build_profile_b_xlsx(xlsx_b)
+            rc_i, _ = self._run_cli(["--data-dir", str(data_dir), "import", str(xlsx_b)])
+            self.assertEqual(rc_i, 0)
+
+            rc_v, v_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "verify",
+                "--orig", "Alex",
+                "--partner", "Devon",
+                "--leg", "2027-01-04:9-5:9-6:36pm",
+                "--leg", "2027-01-05:9-6:36pm:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_v, 0)
+            self.assertTrue(v_data["verified"])
+
+            rc_l, l_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "lock",
+                "--orig", "Alex",
+                "--partner", "Devon",
+                "--leg", "2027-01-04:9-5:9-6:36",
+                "--leg", "2027-01-05:9-6:36:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_l, 0)
+            self.assertTrue(l_data["locked"])
+
+    def test_plan_al_excludes_ala_covered_sat_9_1_and_detects_booked_leave(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 3), "Alex"): "9-1",
+                (date(2027, 4, 10), "Alex"): "ALA",
+            },
+        )
+        p1 = ds.plan_al_period(roster, "Alex", date(2027, 4, 3), date(2027, 4, 9))
+        self.assertEqual(p1["periods"][0]["status"], "ala_covers_9_1")
+        self.assertEqual(p1["swaps_needed"], [])
+
+        p2 = ds.plan_al_period(roster, "Alex", date(2027, 4, 10), date(2027, 4, 16))
+        self.assertEqual(p2["periods"][0]["status"], "sat_already_leave_or_sr")
+        self.assertEqual(p2["swaps_needed"], [])
+
+    def test_shift_hours_non_padded_month_and_unavailable_does_not_corrupt_totals(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 4), "Alex"): "9-5",
+                (date(2027, 4, 11), "Alex"): "9-5",
+                (date(2027, 4, 18), "Alex"): "9-5",
+                (date(2027, 4, 25), "Alex"): "9-1",
+                (date(2027, 4, 3), "Blair"): "9-5",
+            },
+        )
+        top = ds.suggest_shift_hour_topup(
+            roster,
+            "Alex",
+            year_month="2027-4",
+            today=date(2027, 4, 1),
+            unavailable="2027-04-04,2027-04-11",
+        )
+        self.assertEqual(top["target_month"], "2027-04")
+        apr_row = next(m for m in top["months"] if m["month"] == "2027-04")
+        self.assertEqual(apr_row["shift_duty_hours"], 28.0)
+        self.assertEqual(top["topup_options"], [])
+
+        res = ds.find_swaps(
+            roster,
+            "Alex",
+            date(2027, 4, 4),
+            today=date(2027, 4, 1),
+            unavailable="2027-04-11,2027-04-18",
+        )
+        blair_opts = [o for o in res["options"] if o.partners == ["Blair"]]
+        self.assertTrue(blair_opts)
+        self.assertTrue(
+            any("Alex" in w and "28h -> 20h" in w for w in blair_opts[0].shift_hour_warnings)
+        )
+
+
 class TestPackagingSync(unittest.TestCase):
     def test_gemini_gem_pack_matches_skill_sources(self) -> None:
         repo = Path(__file__).resolve().parents[1]

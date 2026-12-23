@@ -566,8 +566,8 @@ def _apply_shift(assign: DayAssignment, shift_code: str, note: str = "") -> None
 
 _AUX_RESERVED_WORDS = {
     "sleeping", "night", "day", "off", "name", "sunday", "monday", "tuesday", "wednesday",
-    "thursday", "friday", "saturday", "pmh", "rp", "al", "ala", "ah", "sr", "sl", "fu",
-    "opc", "cscc", "senior", "queuing", "priority", "meeting", "training", "whole", "half",
+    "thursday", "friday", "saturday", "al", "ala", "ah", "sr", "sl",
+    "senior", "queuing", "priority", "meeting", "training", "whole", "half",
     "actual", "reserve", "total", "am", "pm",
 }
 
@@ -1575,6 +1575,10 @@ def _build_form(
                 partner_hours=hb_before,
             )
         )
+    a_tot_before = round(a_tot_before, 2)
+    a_tot_after = round(a_tot_after, 2)
+    b_tot_before = round(b_tot_before, 2)
+    b_tot_after = round(b_tot_after, 2)
     balanced = (
         abs((a_tot_after - a_tot_before)) < 1e-6
         and abs((b_tot_after - b_tot_before)) < 1e-6
@@ -2121,6 +2125,9 @@ def plan_al_period(
                     f"{sat_d.isoformat()} is already Day Off, so ALA (4h) is unused unless you proactively swap into a "
                     f"9-1 shift on {sat_d.isoformat()} (--mode acquire-9-1) to convert it into ALA (+4h gain)."
                 )
+            elif sat_rec.shift not in WORKING_SHIFTS:
+                p_info["status"] = "sat_already_leave_or_sr"
+                p_info["advice"] = f"{sat_d.isoformat()} (Sat) is already marked '{sat_rec.shift}'; no duty swap needed."
             else:
                 p_info["status"] = "sat_needs_swap_before_ala"
                 p_info["advice"] = (
@@ -2130,8 +2137,16 @@ def plan_al_period(
         idx += 7
         period_num += 1
 
+    ala_covered_sats = {
+        date.fromisoformat(p["saturday_date"])
+        for p in periods
+        if p["status"] == "ala_covers_9_1" and p["saturday_date"]
+    }
+
     swaps_needed: list[dict] = []
     for d in days:
+        if d in ala_covered_sats:
+            continue
         rec = roster.schedule[d][canon]
         is_wknd = d.weekday() >= 5
         is_ph = d in roster.ph_dates
@@ -2140,7 +2155,7 @@ def plan_al_period(
             if rec.shift in WORKING_SHIFTS:
                 needs_swap = True
         else:
-            if rec.shift not in {"9-5", "Off", "AL", "ALA", "AH", "SR"}:
+            if rec.shift in WORKING_SHIFTS and rec.shift != "9-5":
                 needs_swap = True
         if needs_swap:
             swaps_needed.append({
@@ -2176,7 +2191,7 @@ def suggest_shift_hour_topup(
     blocked_dates = unavailable if isinstance(unavailable, set) else parse_unavailable_dates(unavailable)
     work_roster = _clone_roster_with_unavailable(roster, canon, blocked_dates, set())
 
-    monthly_raw = compute_monthly_shift_duty_hours(work_roster, canon)
+    monthly_raw = compute_monthly_shift_duty_hours(roster, canon)
     months_report = [
         {
             "month": ym,
@@ -2188,24 +2203,35 @@ def suggest_shift_hour_topup(
         for ym, hrs in monthly_raw.items()
     ]
 
+    norm_ym: str | None = None
+    t_yr = roster.year
+    t_mo = eff_today.month
+    if year_month is not None:
+        m_ym = re.match(r"^(\d{4})[-/](\d{1,2})$", year_month.strip())
+        if not m_ym or not (1 <= int(m_ym.group(2)) <= 12):
+            raise ValueError(f"Invalid --month '{year_month}'. Expected YYYY-MM (e.g. 2027-04).")
+        t_yr, t_mo = int(m_ym.group(1)), int(m_ym.group(2))
+        norm_ym = f"{t_yr:04d}-{t_mo:02d}"
+
     result: dict = {
         "staff": canon,
         "profile": roster.profile,
         "bonus_applicable": roster.profile == "profile_a",
         "threshold": SHIFT_DUTY_BONUS_THRESHOLD,
         "months": months_report,
-        "target_month": year_month,
+        "target_month": norm_ym,
         "topup_options": [],
     }
     if roster.profile != "profile_a":
         return result
 
-    target_ym = year_month
+    target_ym = norm_ym
     if target_ym is None:
         cur_ym = f"{eff_today.year:04d}-{eff_today.month:02d}"
         for m in months_report:
             if m["month"] >= cur_ym and m["deficit"] > 0:
                 target_ym = m["month"]
+                t_yr, t_mo = (int(x) for x in target_ym.split("-"))
                 break
     result["target_month"] = target_ym
     if not target_ym:
@@ -2215,7 +2241,6 @@ def suggest_shift_hour_topup(
     if cur_hrs >= SHIFT_DUTY_BONUS_THRESHOLD:
         return result
 
-    t_yr, t_mo = (int(x) for x in target_ym.split("-"))
     cutoff = _published_roster_cutoff(work_roster)
     target_dates = sorted(
         d for d in work_roster.schedule
@@ -2255,7 +2280,7 @@ def suggest_shift_hour_topup(
                 )
                 passed, _ = verify_swap_option(work_roster, opt, eff_today)
                 if passed:
-                    warns, _ = evaluate_shift_duty_bonus_impact(work_roster, opt)
+                    warns, _ = evaluate_shift_duty_bonus_impact(roster, opt)
                     key = (p, d_gain, None)
                     if key not in seen_pairs:
                         seen_pairs.add(key)
@@ -2300,7 +2325,7 @@ def suggest_shift_hour_topup(
                     )
                     passed, _ = verify_swap_option(work_roster, opt, eff_today)
                     if passed:
-                        warns, _ = evaluate_shift_duty_bonus_impact(work_roster, opt)
+                        warns, _ = evaluate_shift_duty_bonus_impact(roster, opt)
                         key = (p, d_gain, d_pay)
                         if key not in seen_pairs:
                             seen_pairs.add(key)
@@ -2449,6 +2474,7 @@ def verify_custom_swap(
 
     valid_shifts = WORKING_SHIFTS | {"Off"}
     canon_shift_map = {s.lower(): s for s in valid_shifts}
+    canon_shift_map["9-6:36"] = "9-6:36pm"
     normalized_legs: list[tuple[date, str, str]] = []
     for dt, orig_after, partner_after in legs:
         if dt not in roster.schedule:
@@ -2758,7 +2784,7 @@ def find_swaps(
             )
             if not cw_ok:
                 continue
-            sh_warns, sh_pen = evaluate_shift_duty_bonus_impact(work_roster, opt)
+            sh_warns, sh_pen = evaluate_shift_duty_bonus_impact(roster, opt)
             opt.shift_hour_warnings = sh_warns
             opt.coworker_notes = cw_notes
             opt.score = round(opt.score + cw_bonus - sh_pen, 1)
@@ -3070,6 +3096,7 @@ def _solve_weekday_special(
             ]
             if len(extra_9636) < 4:
                 continue
+            extra_9636.sort(key=lambda d: (abs((d - target_date).days), d))
             five_days = [target_date] + extra_9636[:4]
             base_legs = [(d, "9-5", "9-6:36pm") for d in five_days]
             base_c_ov = {d: "9-5" for d in five_days}
@@ -4661,10 +4688,17 @@ def cmd_find(args: argparse.Namespace) -> int:
 
 
 def _parse_leg_spec(spec: str) -> tuple[date, str, str]:
-    parts = [p.strip() for p in spec.split(":")]
-    if len(parts) != 3 or not all(parts):
+    if ":" not in spec:
         raise ValueError(f"Invalid --leg '{spec}'. Expected DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5).")
-    return _parse_user_date(parts[0]), parts[1], parts[2]
+    dt_str, rest = spec.split(":", 1)
+    shift_parts = [p.strip() for p in re.split(r":(?!36(?:pm)?(?:\s*:|\s*$))", rest, flags=re.IGNORECASE)]
+    if not dt_str.strip() or len(shift_parts) != 2 or not all(shift_parts):
+        raise ValueError(f"Invalid --leg '{spec}'. Expected DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5).")
+    norm = [
+        "9-6:36pm" if s.lower() == "9-6:36" else s
+        for s in shift_parts
+    ]
+    return _parse_user_date(dt_str.strip()), norm[0], norm[1]
 
 
 def cmd_verify(args: argparse.Namespace) -> int:

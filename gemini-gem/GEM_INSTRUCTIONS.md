@@ -62,7 +62,8 @@ spec.loader.exec_module(ds)
 
 xlsx_files = find_files("*.xlsx")
 roster = ds.parse_roster_xlsx(xlsx_files[0])
-partner_roster = ds.parse_roster_xlsx(xlsx_files[1]) if len(xlsx_files) > 1 else None
+# Only load a second distinct partner roster when the user explicitly requests coworker lookup:
+partner_roster = None
 
 # Only populate if user explicitly sent "lock #N":
 pending_swaps = []
