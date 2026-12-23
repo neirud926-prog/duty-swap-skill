@@ -41,33 +41,45 @@ Any shift worked on a **Sat-PH Sunday** (a Sunday immediately following a Saturd
    - **Weekend Sat ↔ Sun (Non-PH, Non-Sat-PH-Sun)**: Interchangeable whenever working hours balance — examples include 1-for-1 (`9-5 ↔ 1-9`), 2-for-1 (`9-1 × 2 = 8 h` ↔ `9-5` or `1-9`), and same-day merges (`9-1` + `1-9` → `9-9`, 12 h).
    - **Public Holiday (`PH`) or Sat-PH Sunday (0 h)**: Can be given away one-way (Level 0) to any available colleague on `Off`; recipient earns `AH` (PH) or `SR` (Sat-PH Sunday). Cannot balance an 8 h or 4 h regular shift.
 4. **Coupled `Night + Sleeping` Block** (never split):
-   - **Example — Same-dates 12 h direct swap**: `Fri Night (3 h) + Sat Sleeping (9 h)` ↔ `Fri 9-5 (8 h) + Sat 9-1 (4 h)` (12 h = 12 h, no future payback).
-   - **Example — Reciprocal Night Block**:
+   - **Priority**: `Night ↔ Night` reciprocal swaps are strictly prioritized over non-Night equal-hour combinations (non-Night combos such as `Fri Night + Sat Sleeping (12 h) ↔ Fri 9-5 + Sat 9-1 (12 h)` remain valid and are still shown at lower priority).
+   - **Reciprocal Night Block patterns**:
      - Normal 12 h (`3 + 9`): `Mon–Thu` ↔ `Mon–Thu`; `Fri–Sat` / `Sun–Mon` ↔ `Fri–Sat` / `Sun–Mon`; `Sat–Sun` ↔ `Sat–Sun`.
      - Cross-PH partial hours: `(3 h + 0 h)` ↔ `(3 h + 0 h)` only; `(0 h + 9 h)` ↔ `(0 h + 9 h)` only.
      - Double-PH / 0 h `(0 h + 0 h)`: Level 0 giveaway.
-5. **Availability**: A staff member cannot work on any day they already hold a shift (except legal Sat/Sun `9-1 + 1-9 → 9-9` merge), `AL`, `ALA`, `AH`, `SR`, `S/L`, half-day `(am)`/`(pm)` leave, user-declared planned unavailable dates, or a `MEETING, S/L AND TRAINING` / FU note. `Sleeping` day cannot combine with any other shift; no shift combines with `Night`.
+5. **Availability**: A staff member cannot work on any day they already hold a shift (except legal Sat/Sun `9-1 + 1-9 → 9-9` merge), `AL`, `ALA`, `AH`, `SR` (unless released by swapping away its originating shift), `S/L`, half-day `(am)`/`(pm)` leave, user-declared planned unavailable dates, or a `MEETING, S/L AND TRAINING` / FU note. `Sleeping` day cannot combine with any other shift; no shift combines with `Night`.
 6. **Weekly True Rest Day Invariant (`AL`/`ALA`/`PH` ≠ Rest Day)**:
    - Every Mon–Sun calendar week touched by a swap must retain **at least 1 True Rest Day** (non-PH `Off` or `SR`).
    - Working Saturday (`9-1`/`9-5`/`1-9`) OR taking `AL`/`ALA` on Saturday leaves Sunday as the **only** weekly Rest Day — so Sunday of that same week CANNOT be worked.
    - Only a `Sat Night + Sun Sleeping` week or a `Sat-PH Sunday` working week may have 0 Rest Days in that week because both explicitly earn a compensated `SR`.
-7. **SR Double-Rest & 30-Day Forward Relocation**:
-   - A week containing an `SR` (compensated Rest Day from an earlier `Sat–Sun Night Block` or `Sat-PH Sunday`) requires **2 True Rest Days** (`SR` + that week's own regular Rest Day).
-   - Neither the `SR` day nor its companion Rest Day may be worked unless the staff member has a spare `Day Off` (a week with ≥ 2 True Rest Days) within **+1 to +30 days forward** of the originating weekend shift to absorb the relocated `SR`.
+7. **Strict Asymmetric `SR` Gate & Release Rule**:
+   - **Legal `SR` Window**: Any newly acquired `Sat Night + Sun Sleeping` or `Sat-PH Sunday` shift MUST have a confirmed spare `Day Off` (a week with ≥ 2 True Rest Days) in the **published** roster within either:
+     - **Same calendar month backward** (`date(origin.year, origin.month, 1)` through `origin - 1` — never the previous calendar month), OR
+     - **+1 to +30 days forward** (`origin + 1` through `origin + 30`).
+   - **Hard Gate**: If no spare `Day Off` exists in the legal window (including when the 30-day window extends into an unpublished future roster month), the swap is **rejected** — unless a Level 2 helper swap creates a spare `Day Off` inside the legal window. Unverified next-roster ideas appear only as a separate unverified fallback note.
+   - **Existing `SR` Protection & Release**: A week containing an existing `SR` requires **2 True Rest Days** unless relocated within its legal window. If a staff member swaps **away** the `Sat Night + Sun Sleeping` or `Sat-PH Sunday` shift that generated an `SR`, that paired `SR` slot is **released** back to regular `Off` (available for swapping and no longer locking double rest).
 8. **No Working >= 7 Consecutive Days**:
    - Standard cap: **<= 6 consecutive working days**.
    - **Exception 1 (`Sun–Sat` 7 days)**: Allowed when the 7-day span runs exactly Sunday through Saturday with True Rest Days on both the preceding Saturday and the following Sunday.
-   - **Exception 2 (`Sat Night` + `Sun Sleeping`)**: Allowed up to 13 consecutive days when compensated by an `SR` within 30 days forward.
+   - **Exception 2 (`Sat Night` + `Sun Sleeping`)**: Allowed up to 13 consecutive days when compensated by a confirmed `SR` within its legal same-month / +30-day window.
 
-## 4. Mandatory Independent Counter-Check & Ranking
+## 4. Mandatory Independent Counter-Check, Tiers & Session Memory
 
-Every candidate option MUST pass `verify_swap_option()` independently against the raw roster before being shown to the user:
+Every verified option MUST pass `verify_swap_option()` independently against the effective roster:
 1. `no_past_dates`
-2. `raw_slot_availability` (re-checks active shifts, strikethroughs, leaves, and user-blocked dates)
-3. `hours_balanced_0h` (includes PH = 0 h and Sat-PH Sunday = 0 h)
+2. `raw_slot_availability` (re-checks active shifts, strikethroughs, leaves, released `SR` slots, and user-blocked dates)
+3. `hours_balanced_0h` (exact `0 h` net change per staff member across single forms or 3-party net-zero cycles; PH = 0 h, Sat-PH Sunday = 0 h)
 4. `night_sleeping_coupled`
 5. `weekly_true_rest_day_ok` (`AL`/`ALA`/`PH` ≠ RD)
 6. `consecutive_streak_ok` (`<= 6` or valid exception)
-7. `sr_30day_protection_ok`
+7. `sr_30day_protection_ok` (strict asymmetric same-month backward or +30-day forward window)
 
-Verified options sort strictly **Easiest → Hardest** (`Level 0` → `Level 1` → `Level 2`), then by weighted score within each tier (`+50` preferred colleague, `+20` same month, `+15` closer date, `+10` streak ≤ 5 d, `+8` non-adjacent to AL/Night/Sleeping, `+8` keeps 2-day weekend). Default search window: 35 days weekdays, 90 days (1–3 months) weekends/Night Blocks.
+### Difficulty Tiers (`Level 0–3`) & Auto-Expansion
+- **Level 0 (Easiest)**: 0 h `PH` or `Sat-PH Sunday` one-way giveaway.
+- **Level 1 (Easy — 1 Colleague)**: 1-colleague equal-hour swaps (reciprocal, same-day direct, `9-1 × 2 ↔ 9-5`, `9-9` merge, reciprocal Night + single-date bridge, low-priority non-Night equal-hour combo).
+- **Level 2 (Advanced — Multi-Step / 2–3+ Colleagues)**: Helper clears a busy shift (including `9-9` via `9-9` or `8 h + 4 h`), helper creates a spare `Day Off` inside the legal `SR` window, or 3-staff net-zero hour-bridge cycle.
+- **Level 3 (Hard — Multi-Day Equal-Hour Combo)**: Multi-day differential balancing (e.g., four weekday `9-6 ↔ 9-5` swaps = 4 h).
+
+Default search targets **3–5 verified options**: stops at Level 0–1 when `>= 3` verified options exist (and prompts whether the user wants deeper Level 2–3 options), and auto-expands to Level 2 → Level 3 when `< 3` verified options exist. Default search window: 35 days weekdays, 90 days weekends/Night Blocks.
+
+### Explicit Session Commands
+Prior chat discussions are never assumed committed. Use `duty_swap.py lock` to explicitly overlay a verified swap onto subsequent searches, `duty_swap.py status` to inspect active roster + locked swaps, and `duty_swap.py reset` to clear locked swaps and session filters while keeping the imported `.xlsx` roster. Importing a newer `.xlsx` automatically clears stale locked swaps.

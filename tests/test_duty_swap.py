@@ -836,6 +836,359 @@ class TestCustomSwapVerifier(unittest.TestCase):
                 sys.stdout = old_stdout
 
 
+class TestStrictSrWindowAndRelease(unittest.TestCase):
+    def test_newly_acquired_sat_night_rejected_without_spare_day_off_and_rejects_prev_month(self) -> None:
+        roster = _make_roster(
+            ["Daniel"],
+            date(2027, 3, 22),
+            65,
+            overrides={
+                (date(2027, 4, 3), "Daniel"): "9-1",
+                (date(2027, 4, 10), "Daniel"): "9-1",
+                (date(2027, 4, 24), "Daniel"): "9-1",
+                (date(2027, 5, 1), "Daniel"): "9-1",
+                (date(2027, 5, 8), "Daniel"): "9-1",
+                (date(2027, 5, 15), "Daniel"): "9-1",
+            },
+        )
+        ok, msgs, _ = ds.check_consecutive_days(
+            roster,
+            "Daniel",
+            {date(2027, 4, 17): "Night", date(2027, 4, 18): "Sleeping"},
+            [date(2027, 4, 17)],
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("confirmed spare Day Off" in m for m in msgs))
+
+    def test_same_month_backward_spare_day_off_satisfies_sr_requirement(self) -> None:
+        roster = _make_roster(
+            ["Daniel"],
+            date(2027, 3, 29),
+            55,
+            overrides={
+                (date(2027, 4, 10), "Daniel"): "9-1",
+                (date(2027, 4, 24), "Daniel"): "9-1",
+                (date(2027, 5, 1), "Daniel"): "9-1",
+                (date(2027, 5, 8), "Daniel"): "9-1",
+                (date(2027, 5, 15), "Daniel"): "9-1",
+            },
+        )
+        ok, _, srs = ds.check_consecutive_days(
+            roster,
+            "Daniel",
+            {date(2027, 4, 17): "Night", date(2027, 4, 18): "Sleeping"},
+            [date(2027, 4, 17)],
+        )
+        self.assertTrue(ok)
+        self.assertTrue(any("2027-04-03" in s or "2027-04-04" in s for s in srs))
+
+    def test_swapping_away_sat_night_releases_paired_sr_for_same_month_swap(self) -> None:
+        roster = _make_roster(
+            ["Daniel", "Bob"],
+            date(2027, 4, 1),
+            45,
+            overrides={
+                (date(2027, 4, 3), "Daniel"): "1-9",
+                (date(2027, 4, 10), "Daniel"): "Night",
+                (date(2027, 4, 11), "Daniel"): "Sleeping",
+                (date(2027, 4, 17), "Daniel"): "SR",
+                (date(2027, 4, 24), "Daniel"): "9-1",
+                (date(2027, 5, 1), "Daniel"): "9-1",
+                (date(2027, 5, 8), "Daniel"): "9-1",
+                (date(2027, 4, 17), "Bob"): "Night",
+                (date(2027, 4, 18), "Bob"): "Sleeping",
+                (date(2027, 4, 24), "Bob"): "SR",
+            },
+        )
+        res = ds.verify_custom_swap(
+            roster,
+            "Daniel",
+            "Bob",
+            legs=[
+                (date(2027, 4, 10), "Off", "Night"),
+                (date(2027, 4, 11), "Off", "Sleeping"),
+                (date(2027, 4, 17), "Night", "Off"),
+                (date(2027, 4, 18), "Sleeping", "Off"),
+            ],
+            today=date(2027, 4, 1),
+        )
+        self.assertTrue(res["verified"], f"Expected verified swap using released SR, got {res['failures']}")
+
+    def test_unpublished_future_month_cannot_satisfy_sr_gate(self) -> None:
+        staff = [f"Staff{i}" for i in range(1, 9)]
+        overrides = {
+            (date(2027, 5, 1), "Staff1"): "9-1",
+            (date(2027, 5, 8), "Staff2"): "Night",
+            (date(2027, 5, 9), "Staff2"): "Sleeping",
+        }
+        roster = _make_roster(staff, date(2027, 5, 1), 45, overrides=overrides)
+        self.assertEqual(ds._published_roster_cutoff(roster), date(2027, 5, 9))
+        ok, msgs, _ = ds.check_consecutive_days(
+            roster,
+            "Staff1",
+            {date(2027, 5, 8): "Night", date(2027, 5, 9): "Sleeping"},
+            [date(2027, 5, 8)],
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("unpublished future roster" in m for m in msgs))
+
+
+class TestMultiStepLevelsAndNightPriority(unittest.TestCase):
+    def test_night_for_night_strictly_outranks_non_night_equal_hour_combo(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair", "Casey"],
+            date(2027, 4, 1),
+            40,
+            overrides={
+                (date(2027, 4, 9), "Alex"): "Night",
+                (date(2027, 4, 10), "Alex"): "Sleeping",
+                (date(2027, 4, 16), "Blair"): "Night",
+                (date(2027, 4, 17), "Blair"): "Sleeping",
+                (date(2027, 4, 9), "Casey"): "9-5",
+                (date(2027, 4, 10), "Casey"): "9-1",
+            },
+        )
+        res = ds.find_swaps(roster, "Alex", date(2027, 4, 9), today=date(2027, 4, 1), max_level=1)
+        cats = [o.category for o in res["options"]]
+        self.assertIn("reciprocal_night_block", cats)
+        self.assertIn("equal_hour_night_combo", cats)
+        night_opt = next(o for o in res["options"] if o.category == "reciprocal_night_block")
+        combo_opt = next(o for o in res["options"] if o.category == "equal_hour_night_combo")
+        self.assertGreater(night_opt.score, combo_opt.score)
+        self.assertLess(cats.index("reciprocal_night_block"), cats.index("equal_hour_night_combo"))
+
+    def test_level2_sr_dayoff_chain_and_max_level_cap(self) -> None:
+        staff = ["Alex", "Blair", "Casey", "Devon"]
+        overrides = {
+            (date(2027, 4, 3), "Alex"): "9-1",
+            (date(2027, 4, 10), "Alex"): "Night",
+            (date(2027, 4, 11), "Alex"): "Sleeping",
+            (date(2027, 4, 17), "Alex"): "9-1",
+            (date(2027, 4, 24), "Alex"): "9-1",
+            (date(2027, 5, 1), "Alex"): "9-1",
+            (date(2027, 5, 8), "Alex"): "9-1",
+            (date(2027, 5, 15), "Alex"): "9-1",
+            (date(2027, 5, 22), "Alex"): "9-1",
+            (date(2027, 4, 3), "Blair"): "9-1",
+            (date(2027, 4, 10), "Blair"): "9-1",
+            (date(2027, 4, 17), "Blair"): "9-1",
+            (date(2027, 4, 24), "Blair"): "Night",
+            (date(2027, 4, 25), "Blair"): "Sleeping",
+            (date(2027, 5, 1), "Blair"): "9-1",
+            (date(2027, 5, 8), "Blair"): "9-1",
+            (date(2027, 5, 15), "Blair"): "9-1",
+            (date(2027, 5, 22), "Blair"): "9-1",
+            (date(2027, 3, 20), "Casey"): "9-1",
+            (date(2027, 3, 27), "Devon"): "9-1",
+        }
+        roster = _make_roster(staff, date(2027, 3, 15), 75, overrides=overrides)
+        res_l1 = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 3, 15), max_level=1)
+        self.assertEqual(res_l1["options"], [])
+        self.assertEqual(res_l1["effective_max_level"], 1)
+        self.assertTrue(res_l1["has_more_advanced"])
+
+        res_auto = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 3, 15))
+        sr_chains = [o for o in res_auto["options"] if o.category == "night_sr_dayoff_chain"]
+        self.assertTrue(sr_chains, "Expected auto-expansion to discover Level 2 night_sr_dayoff_chain")
+        self.assertTrue(all(o.verified for o in sr_chains))
+        self.assertEqual(sr_chains[0].level, 2)
+
+    def test_level2_three_party_hour_bridge_and_99_helper_clear(self) -> None:
+        staff = ["Alex", "Blair", "Casey", "Devon", "Evan"]
+        overrides = {
+            (date(2027, 4, 3), "Alex"): "1-9",
+            (date(2027, 4, 10), "Alex"): "Night",
+            (date(2027, 4, 11), "Alex"): "Sleeping",
+            (date(2027, 4, 17), "Alex"): "SR",
+            (date(2027, 4, 3), "Blair"): "Night",
+            (date(2027, 4, 4), "Blair"): "Sleeping",
+            (date(2027, 4, 10), "Blair"): "SR",
+            (date(2027, 4, 11), "Casey"): "1-9",
+            (date(2027, 4, 17), "Devon"): "Night",
+            (date(2027, 4, 18), "Devon"): "Sleeping",
+            (date(2027, 4, 24), "Devon"): "SR",
+            (date(2027, 4, 10), "Devon"): "9-9",
+            (date(2027, 3, 20), "Evan"): "9-5",
+            (date(2027, 3, 27), "Evan"): "9-1",
+            (date(2027, 4, 25), "Alex"): "9-1",
+        }
+        roster = _make_roster(staff, date(2027, 3, 15), 55, overrides=overrides)
+        res = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 3, 15))
+        cats = {o.category for o in res["options"]}
+        self.assertIn("three_party_hour_bridge", cats)
+        self.assertIn("night_helper_clear", cats)
+        for opt in res["options"]:
+            self.assertTrue(opt.verified)
+
+    def test_level3_multiday_96_bridge_for_weekend_4h_shift(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            35,
+            overrides={
+                (date(2027, 4, 10), "Alex"): "9-1",
+                (date(2027, 4, 5), "Blair"): "9-6",
+                (date(2027, 4, 6), "Blair"): "9-6",
+                (date(2027, 4, 7), "Blair"): "9-6",
+                (date(2027, 4, 8), "Blair"): "9-6",
+                (date(2027, 4, 17), "Blair"): "9-5",
+                (date(2027, 4, 24), "Blair"): "9-5",
+            },
+        )
+        res = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 4, 1))
+        l3 = [o for o in res["options"] if o.category == "level3_multiday_96_bridge"]
+        self.assertTrue(l3, "Expected Level 3 4x (9-6 <-> 9-5) bridge for 4h weekend shift")
+        self.assertEqual(l3[0].level, 3)
+        self.assertTrue(l3[0].verified)
+        self.assertEqual(res["effective_max_level"], 3)
+
+    def test_auto_expansion_stops_at_l1_when_three_options_found_and_fallback_marked_unverified(self) -> None:
+        staff = ["Alex", "Blair", "Casey", "Devon"]
+        roster = _make_roster(
+            staff,
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 10), "Alex"): "9-1",
+                (date(2027, 4, 17), "Blair"): "9-1",
+                (date(2027, 4, 17), "Casey"): "9-1",
+                (date(2027, 4, 17), "Devon"): "9-1",
+            },
+        )
+        res = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 4, 1))
+        self.assertGreaterEqual(len(res["options"]), 3)
+        self.assertEqual(res["effective_max_level"], 1)
+        self.assertTrue(res["has_more_advanced"])
+
+        staff_fb = [f"S{i}" for i in range(1, 9)]
+        roster_fb = _make_roster(
+            staff_fb,
+            date(2027, 5, 1),
+            45,
+            overrides={
+                (date(2027, 5, 1), "S1"): "9-1",
+                (date(2027, 5, 8), "S1"): "Night",
+                (date(2027, 5, 9), "S1"): "Sleeping",
+                (date(2027, 5, 1), "S2"): "Night",
+                (date(2027, 5, 2), "S2"): "Sleeping",
+                (date(2027, 5, 9), "S2"): "9-1",
+            },
+        )
+        res_fb = ds.find_swaps(roster_fb, "S1", date(2027, 5, 8), today=date(2027, 5, 1))
+        self.assertEqual(res_fb["options"], [])
+        self.assertTrue(res_fb["fallbacks"])
+        self.assertFalse(res_fb["fallbacks"][0]["verified"])
+
+
+class TestSessionOverlayCommands(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        try:
+            sys.stdout = buf
+            rc = ds.main(argv)
+        finally:
+            sys.stdout = old_stdout
+        return rc, json.loads(buf.getvalue())
+
+    def test_lock_status_inspect_find_reset_and_import_clear_stale_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "calendar.xlsx"
+            data_dir = Path(td) / "data"
+            _build_minimal_xlsx(xlsx)
+
+            rc_imp, imp_data = self._run_cli(["--data-dir", str(data_dir), "import", str(xlsx)])
+            self.assertEqual(rc_imp, 0)
+            self.assertEqual(imp_data["cleared_stale_pending_swaps"], 0)
+
+            rc_bad, bad_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "lock",
+                "--orig", "ML",
+                "--partner", "KH",
+                "--leg", "2027-01-04:Off:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(bad_data["locked"])
+
+            rc_lock, lock_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "lock",
+                "--orig", "ML",
+                "--partner", "KH",
+                "--leg", "2027-01-01:Off:9-5",
+                "--label", "Jan 1 PH giveaway",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_lock, 0)
+            self.assertTrue(lock_data["locked"])
+            self.assertEqual(lock_data["pending_swaps_count"], 1)
+
+            rc_st, st_data = self._run_cli(["--data-dir", str(data_dir), "status"])
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(st_data["pending_swaps_count"], 1)
+            self.assertEqual(st_data["pending_swaps"][0]["label"], "Jan 1 PH giveaway")
+
+            rc_ins, ins_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "inspect",
+                "--staff", "ML",
+                "--date", "2027-01-01",
+            ])
+            self.assertEqual(rc_ins, 0)
+            self.assertEqual(ins_data["shift"], "Off")
+            self.assertEqual(ins_data["pending_swaps_applied"], 1)
+
+            rc_ins_raw, ins_raw = self._run_cli([
+                "--data-dir", str(data_dir),
+                "inspect",
+                "--staff", "ML",
+                "--date", "2027-01-01",
+                "--no-pending",
+            ])
+            self.assertEqual(rc_ins_raw, 0)
+            self.assertEqual(ins_raw["shift"], "9-5")
+            self.assertEqual(ins_raw["pending_swaps_applied"], 0)
+
+            rc_find, find_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "find",
+                "--staff", "ML",
+                "--date", "2027-01-01",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_find, 0)
+            self.assertEqual(find_data["pending_swaps_applied"], 1)
+            self.assertEqual(find_data["current_shift"], "Off")
+
+            rc_rst, rst_data = self._run_cli(["--data-dir", str(data_dir), "reset", "--json"])
+            self.assertEqual(rc_rst, 0)
+            self.assertEqual(rst_data["cleared_pending_swaps"], 1)
+            self.assertTrue(rst_data["roster_preserved"])
+
+            rc_st2, st_data2 = self._run_cli(["--data-dir", str(data_dir), "status"])
+            self.assertEqual(rc_st2, 0)
+            self.assertEqual(st_data2["pending_swaps_count"], 0)
+            self.assertTrue(st_data2["roster_ready"])
+
+            self._run_cli([
+                "--data-dir", str(data_dir),
+                "lock",
+                "--orig", "ML",
+                "--partner", "KH",
+                "--leg", "2027-01-01:Off:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            rc_reimp, reimp_data = self._run_cli(["--data-dir", str(data_dir), "import", str(xlsx)])
+            self.assertEqual(rc_reimp, 0)
+            self.assertEqual(reimp_data["cleared_stale_pending_swaps"], 1)
+
+
 class TestPackagingSync(unittest.TestCase):
     def test_gemini_gem_pack_matches_skill_sources(self) -> None:
         repo = Path(__file__).resolve().parents[1]

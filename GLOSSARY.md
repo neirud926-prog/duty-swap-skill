@@ -33,7 +33,7 @@ A paid day off earned by working a **Shift Duty** on a **Public Holiday (`PH`)**
 _Avoid_: Comp leave, PH credit, lieu day
 
 **Substituted Rest Day (`SR`)**:
-A replacement **Rest Day** granted within 30 days forward when a **Staff Member** works a weekend **Night Block** (`Sat Night` + `Sun Sleeping`) or a **Sat-PH Sunday**. A week holding an **SR** requires two true **Rest Day** entries unless a spare `Day Off` exists within 30 days forward of the originating shift.
+A replacement **Rest Day** required whenever a **Staff Member** works a weekend **Night Block** (`Sat Night` + `Sun Sleeping`) or a **Sat-PH Sunday**, booked onto a spare `Day Off` either earlier in the **same calendar month** (`1st..origin-1`) or within **30 days forward** (`origin+1..origin+30`)—never in a previous month. Without a confirmed spare `Day Off` in that window, taking on the originating shift is invalid unless a multi-step swap creates one; conversely, swapping the originating shift away releases its paired **SR** back to a regular `Off` day.
 _Avoid_: Comp off, extra DO
 
 **Rest Day**:
@@ -63,6 +63,14 @@ _Avoid_: Hour tolerance, shift parity
 **Consecutive Work Streak**:
 The count of uninterrupted working days (including `Sleeping` and half-day `9-1`) between two **Rest Day** entries, capped at 6 days except for a `Sun–Sat` 7-day block flanked by rest days or a `Sat Night` + `Sun Sleeping` **Night Block** compensated by a **Substituted Rest Day (`SR`)**.
 _Avoid_: 7-day rule, fatigue streak
+
+**Swap Tier**:
+The difficulty classification used to sort verified swap options from easiest to hardest: `Level 0` (0 h giveaway), `Level 1` (single colleague direct or reciprocal equal-hour swap), `Level 2` (2–3+ colleagues, helper shift-clear, 30-day **SR** `Day Off` creation, or 3-party hour bridge), and `Level 3` (multi-day equal-hour combinations across distant dates or longer chains).
+_Avoid_: Complexity score, difficulty band
+
+**Pending Swap Overlay**:
+A temporary, explicitly user-locked set of uncommitted swap changes applied on top of the imported **Roster Calendar** during multi-swap planning, cleared on `reset` or when a newer **Roster Calendar** is imported.
+_Avoid_: Chat memory, assumed swap
 
 **Swap Form**:
 The team's "Shift duty swapping" paper or table record listing each date, original and replacement **Staff Member** with shift and **Working Hours**, **Working Hours Balance**, and the two mandatory sign-off checks.

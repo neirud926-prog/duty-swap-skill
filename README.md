@@ -45,7 +45,7 @@ python3 skills/duty-swap/scripts/duty_swap.py setup --staff "Daniel" --lang yue
 # 2. Import latest Excel calendar
 python3 skills/duty-swap/scripts/duty_swap.py import /path/to/Leave_Relief_Shift_Calendar_2027.xlsx
 
-# 3. Find ranked swap options (Easiest -> Hardest) with preference filters
+# 3. Find ranked swap options (auto-expands Level 0-1 -> 2 -> 3 to target 3-5 options)
 python3 skills/duty-swap/scripts/duty_swap.py find \
   --staff "Daniel" --date 2027-01-31 \
   --unavailable "2027-01-23..2027-01-31" \
@@ -56,19 +56,29 @@ python3 skills/duty-swap/scripts/duty_swap.py find \
 python3 skills/duty-swap/scripts/duty_swap.py verify \
   --orig "Daniel" --partner "Alex" \
   --leg 2027-01-31:Off:9-5 --leg 2027-03-21:9-5:Off
+
+# 5. Explicitly lock a confirmed swap into the session overlay, inspect status, or reset session memory
+python3 skills/duty-swap/scripts/duty_swap.py lock \
+  --orig "Daniel" --partner "Alex" \
+  --leg 2027-01-31:Off:9-5 --leg 2027-03-21:9-5:Off
+python3 skills/duty-swap/scripts/duty_swap.py status
+python3 skills/duty-swap/scripts/duty_swap.py reset
 ```
 
 ---
 
 ## Key Rules Enforced
 
-- **General Equal-Hour Swap Rule**: Any swap combination where every involved staff member keeps an exact `0 h` net working-hour change and satisfies availability, Weekly True Rest Day (`AL`/`ALA`/`PH` ≠ RD), `SR` 30-day forward protection, and consecutive-day limits is valid — verify any custom multi-day idea with `duty_swap.py verify`.
+- **General Equal-Hour Swap Rule**: Any swap combination where every involved staff member keeps an exact `0 h` net working-hour change and satisfies availability, Weekly True Rest Day (`AL`/`ALA`/`PH` ≠ RD), strict `SR` window, and consecutive-day limits is valid — verify any custom multi-day idea with `duty_swap.py verify`.
 - **Exact Working Hours Balance**: `9-5` / `10-6` / `1-9` = **8 h**, `9-6` = **9 h** (weekday only), `9-1` = **4 h**, `9-9` (`9-1` + `1-9`) = **12 h**, `Night` = **3 h**, `Sleeping` = **9 h**, any **PH** or **Sat-PH Sunday** shift = **0 h** (earns `AH` or `SR`).
-- **Difficulty Tiers (with illustrative examples — not a closed list)**:
+- **Strict Asymmetric `SR` Gate & Release**: Newly acquired `Sat Night + Sun Sleeping` or `Sat-PH Sunday` shifts require a confirmed spare `Day Off` in the published roster within **the same calendar month backward** or **+30 days forward** (never the previous month). Swapping an `SR`-generating shift away releases its paired `SR` slot back to regular `Off`.
+- **Difficulty Tiers (`Level 0–3`, Auto-Expanding to 3–5 Verified Options)**:
   - **Level 0 (Easiest)**: 0 h `PH` or `Sat-PH Sunday` one-way giveaway.
-  - **Level 1 (Easy — 1 Colleague)**: Any legal equal-hour swap with one colleague — for example, `10-6 ↔ 9-5` same-day direct (no payback), `Fri Night + Sat Sleeping (12 h) ↔ Fri 9-5 + Sat 9-1 (12 h)`, reciprocal weekday/weekend/Night swaps, Sat ↔ Sun `9-1 × 2 ↔ 9-5`, or Sat/Sun `9-1 + 1-9 → 9-9` merges.
-  - **Level 2 (Harder — 2 Steps / 2 Colleagues)**: Helper clears a busy colleague's shift first so they can swap with you.
-- **No Working >= 7 Consecutive Days**: Enforces `<= 6` consecutive working days with the two exceptions (`Sun–Sat` 7-day flanked by True Rest Days, and `Sat Night + Sun Sleeping` with `SR` within 30 days forward).
+  - **Level 1 (Easy — 1 Colleague)**: 1-colleague equal-hour swaps (`Night ↔ Night` prioritized over non-Night equal-hour combos, `10-6 ↔ 9-5`, reciprocal swaps, `9-1 × 2 ↔ 9-5`, `9-9` merges).
+  - **Level 2 (Advanced — Multi-Step / 2–3+ Colleagues)**: Helper clears a busy shift (including `9-9` via `9-9` or `8 h + 4 h`), helper creates a spare `Day Off` inside the legal `SR` window, or 3-staff net-zero hour-bridge cycle.
+  - **Level 3 (Hard — Multi-Day Equal-Hour Combo)**: Multi-day differential balancing (e.g., four weekday `9-6 ↔ 9-5` swaps = 4 h). Use `--max-level 1` to stay within simple swaps only.
+- **Explicit Session Memory**: Chat discussions are never silently assumed committed; use `lock` / `status` / `reset` (or chat commands `lock #N`, `status`, `reset`, `more`, `update`) to manage session overlay cleanly.
+- **No Working >= 7 Consecutive Days**: Enforces `<= 6` consecutive working days with the two exceptions (`Sun–Sat` 7-day flanked by True Rest Days, and `Sat Night + Sun Sleeping` with confirmed `SR`).
 - **Accurate Excel Parsing**: Resolves rich-text & cell-inherited OOXML strikethroughs, overflow rows (including `PMH` and `9-1` rows), week-wide `QUEUING PRIORITY` waitlists, Saturday `(am)` non-morning preservation, unique single-edit name typos, explicit full-day leave precedence, and automatic PH detection.
 
 ---

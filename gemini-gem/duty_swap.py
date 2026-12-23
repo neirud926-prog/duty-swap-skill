@@ -33,6 +33,9 @@ SUMMARY_STAFF_ROWS = range(4, 40)
 MAX_LEVEL2_WEEKDAY_PARTNERS = 4
 MAX_LEVEL2_WEEKEND_PARTNERS = 3
 MAX_2FOR1_PAIRS_PER_PARTNER = 2
+TARGET_MIN_OPTIONS = 3
+MAX_LEVEL2_NIGHT_OPTIONS = 8
+MAX_LEVEL3_OPTIONS = 6
 
 SCORE_BASE = 50.0
 SCORE_PREFER_BONUS = 50.0
@@ -47,6 +50,8 @@ SCORE_KEEP_WEEKEND_BONUS = 8.0
 SCORE_DIRECT_NON_FAVOR_BONUS = 10.0
 SCORE_FAVOR_PENALTY = 4.0
 SCORE_EXCEPTION_NOTE_PENALTY = 3.0
+SCORE_NIGHT_FOR_NIGHT_BONUS = 25.0
+SCORE_NON_NIGHT_COMBO_PENALTY = 18.0
 
 WEEKDAY_NIGHT_STARTS = {calendar.MONDAY, calendar.TUESDAY, calendar.WEDNESDAY, calendar.THURSDAY}
 CROSS_WEEKEND_NIGHT_STARTS = {calendar.FRIDAY, calendar.SUNDAY}
@@ -965,6 +970,26 @@ def _is_true_rest_day(roster: RosterData, staff_name: str, d: date, shift: str) 
     return True
 
 
+def _published_roster_cutoff(roster: RosterData) -> date | None:
+    if len(roster.staff) < 8:
+        return None
+    latest: date | None = None
+    for d, day_map in roster.schedule.items():
+        if d.weekday() < 5:
+            continue
+        if any(a.shift in WORKING_SHIFTS for a in day_map.values()):
+            if latest is None or d > latest:
+                latest = d
+    if latest is None:
+        return None
+    wk_mon = latest - timedelta(days=latest.weekday())
+    return wk_mon + timedelta(days=6)
+
+
+def _sr_window_bounds(origin_date: date) -> tuple[date, date]:
+    return date(origin_date.year, origin_date.month, 1), origin_date + timedelta(days=SR_RELOCATE_WINDOW_DAYS)
+
+
 def _find_sr_origin_date(
     roster: RosterData,
     staff_name: str,
@@ -981,17 +1006,136 @@ def _find_sr_origin_date(
                 yr_n = roster.year if not yr_raw else (2000 + int(yr_raw) if len(yr_raw) == 2 else int(yr_raw))
                 try:
                     cand = date(yr_n, mon_n, day_n)
-                    if cand <= sr_date:
+                    if (cand <= sr_date and (sr_date - cand).days <= SR_RELOCATE_WINDOW_DAYS + 7) or (
+                        cand > sr_date and cand.year == sr_date.year and cand.month == sr_date.month
+                    ):
+                        if cand.weekday() == calendar.SUNDAY and get_shift(cand) == "Sleeping" and get_shift(cand - timedelta(days=1)) == "Night":
+                            return cand - timedelta(days=1)
                         return cand
                 except ValueError:
                     pass
     for back in range(1, SR_RELOCATE_WINDOW_DAYS + 1):
         d = sr_date - timedelta(days=back)
-        if d.weekday() == calendar.SUNDAY and get_shift(d) == "Sleeping" and get_shift(d - timedelta(days=1)) == "Night":
+        if d.weekday() == calendar.SATURDAY and get_shift(d) == "Night" and get_shift(d + timedelta(days=1)) == "Sleeping":
             return d
         if d in roster.sat_ph_sundays and get_shift(d) in WORKING_SHIFTS:
             return d
+    month_end_day = calendar.monthrange(sr_date.year, sr_date.month)[1]
+    cur = sr_date + timedelta(days=1)
+    month_end = date(sr_date.year, sr_date.month, month_end_day)
+    while cur <= month_end:
+        if cur.weekday() == calendar.SATURDAY and get_shift(cur) == "Night" and get_shift(cur + timedelta(days=1)) == "Sleeping":
+            return cur
+        if cur in roster.sat_ph_sundays and get_shift(cur) in WORKING_SHIFTS:
+            return cur
+        cur += timedelta(days=1)
     return sr_date - timedelta(days=7)
+
+
+def _released_sr_dates(
+    roster: RosterData,
+    staff_name: str,
+    overrides: dict[date, str],
+) -> set[date]:
+    if not overrides:
+        return set()
+
+    def get_before(d: date) -> str:
+        rec = roster.schedule.get(d, {}).get(staff_name)
+        return rec.shift if rec else "Off"
+
+    def get_after(d: date) -> str:
+        if d in overrides:
+            return overrides[d]
+        return get_before(d)
+
+    swapped_away_origins: set[date] = set()
+    touched_dates = set(overrides.keys())
+    for d in list(touched_dates):
+        touched_dates.add(d - timedelta(days=1))
+        touched_dates.add(d + timedelta(days=1))
+    for d in touched_dates:
+        if d.weekday() == calendar.SATURDAY:
+            was_sat_night = get_before(d) == "Night" and get_before(d + timedelta(days=1)) == "Sleeping"
+            now_sat_night = get_after(d) == "Night" and get_after(d + timedelta(days=1)) == "Sleeping"
+            if was_sat_night and not now_sat_night:
+                swapped_away_origins.add(d)
+                swapped_away_origins.add(d + timedelta(days=1))
+        if d in roster.sat_ph_sundays:
+            if get_before(d) in WORKING_SHIFTS and get_after(d) not in WORKING_SHIFTS:
+                swapped_away_origins.add(d)
+
+    if not swapped_away_origins:
+        return set()
+
+    released: set[date] = set()
+    for origin in swapped_away_origins:
+        win_start, win_end = _sr_window_bounds(origin)
+        cur = win_start
+        while cur <= win_end:
+            if get_before(cur) == "SR":
+                sr_orig = _find_sr_origin_date(roster, staff_name, cur, get_before)
+                if sr_orig in swapped_away_origins or abs((sr_orig - origin).days) <= 1:
+                    released.add(cur)
+            cur += timedelta(days=1)
+    return released
+
+
+def _find_available_sr_day_off(
+    roster: RosterData,
+    staff_name: str,
+    origin_date: date,
+    excluded_week_mons: set[date],
+    get_shift,
+    get_before_shift,
+    released_sr_days: set[date],
+) -> tuple[date | None, bool]:
+    win_start, win_end = _sr_window_bounds(origin_date)
+    origin_wk_mon = origin_date - timedelta(days=origin_date.weekday())
+    cutoff = _published_roster_cutoff(roster)
+    hit_unpublished = False
+
+    candidate_weeks: list[date] = []
+    seen_weeks: set[date] = set()
+    cur = win_start
+    while cur <= win_end:
+        wk_mon = cur - timedelta(days=cur.weekday())
+        if wk_mon != origin_wk_mon and wk_mon not in excluded_week_mons and wk_mon not in seen_weeks:
+            seen_weeks.add(wk_mon)
+            candidate_weeks.append(wk_mon)
+        cur += timedelta(days=1)
+
+    candidate_weeks.sort(key=lambda wm: (0 if wm > origin_wk_mon else 1, abs((wm - origin_wk_mon).days)))
+
+    for wk_mon in candidate_weeks:
+        wk_days = [wk_mon + timedelta(days=i) for i in range(7)]
+        sat_d = wk_mon + timedelta(days=5)
+        sun_d = wk_mon + timedelta(days=6)
+        if sat_d not in roster.schedule or sun_d not in roster.schedule:
+            if wk_mon > origin_wk_mon:
+                hit_unpublished = True
+            continue
+        if cutoff is not None and sun_d > cutoff:
+            hit_unpublished = True
+            continue
+
+        other_active_srs = 0
+        for d in wk_days:
+            if d in released_sr_days:
+                continue
+            if get_shift(d) == "SR" or get_before_shift(d) == "SR":
+                if get_shift(d) == "SR":
+                    sr_orig = _find_sr_origin_date(roster, staff_name, d, get_before_shift)
+                    if abs((sr_orig - origin_date).days) > 1:
+                        other_active_srs += 1
+
+        true_rests = [d for d in wk_days if d in roster.schedule and _is_true_rest_day(roster, staff_name, d, get_shift(d))]
+        if len(true_rests) >= 2 + other_active_srs:
+            for d in true_rests:
+                if win_start <= d <= win_end and (get_shift(d) == "Off" or d in released_sr_days or get_shift(d) == "SR"):
+                    return d, hit_unpublished
+
+    return None, hit_unpublished
 
 
 def _has_spare_day_off_within_30d(
@@ -1001,22 +1145,14 @@ def _has_spare_day_off_within_30d(
     excluded_week_mon: date,
     get_shift,
 ) -> date | None:
-    start_d = origin_date + timedelta(days=1)
-    end_d = origin_date + timedelta(days=SR_RELOCATE_WINDOW_DAYS)
-    seen_weeks: set[date] = set()
-    cur = start_d
-    while cur <= end_d:
-        wk_mon = cur - timedelta(days=cur.weekday())
-        if wk_mon != excluded_week_mon and wk_mon not in seen_weeks:
-            seen_weeks.add(wk_mon)
-            wk_days = [wk_mon + timedelta(days=i) for i in range(7)]
-            true_rests = [d for d in wk_days if _is_true_rest_day(roster, staff_name, d, get_shift(d))]
-            if len(true_rests) >= 2:
-                for d in true_rests:
-                    if start_d <= d <= end_d and get_shift(d) == "Off":
-                        return d
-        cur += timedelta(days=1)
-    return None
+    def get_before(d: date) -> str:
+        rec = roster.schedule.get(d, {}).get(staff_name)
+        return rec.shift if rec else "Off"
+
+    spare, _ = _find_available_sr_day_off(
+        roster, staff_name, origin_date, {excluded_week_mon}, get_shift, get_before, set()
+    )
+    return spare
 
 
 def check_consecutive_days(
@@ -1026,7 +1162,7 @@ def check_consecutive_days(
     focus_dates: list[date],
 ) -> tuple[bool, list[str], list[str]]:
     """Validate consecutive working days (<7 with exceptions), Weekly True Rest Day (AL/ALA/PH != RD),
-    and SR double-rest 30-day forward relocation rules.
+    and strict same-month backward / +30d forward SR booking & release rules.
 
     Returns (is_ok, notes, sr_reminders).
     """
@@ -1048,10 +1184,15 @@ def check_consecutive_days(
             return day_rec[staff_name].shift
         return "Off"
 
+    released_sr = _released_sr_dates(roster, staff_name, overrides)
+
     def get_shift(d: date) -> str:
         if d in overrides:
             return overrides[d]
-        return get_before_shift(d)
+        sh = get_before_shift(d)
+        if sh == "SR" and d in released_sr:
+            return "Off"
+        return sh
 
     notes: list[str] = []
     sr_reminders: list[str] = []
@@ -1081,22 +1222,66 @@ def check_consecutive_days(
                 [],
             )
 
-        sr_days = [d for d in wk_days if get_before_shift(d) == "SR" or get_shift(d) == "SR"]
-        if sr_days and rest_after < 2:
-            origin = _find_sr_origin_date(roster, staff_name, sr_days[0], get_shift)
-            spare = _has_spare_day_off_within_30d(roster, staff_name, origin, wk_mon, get_shift)
+        active_sr_days = [
+            d for d in wk_days
+            if d not in released_sr and (get_before_shift(d) == "SR" or get_shift(d) == "SR")
+        ]
+        if active_sr_days and rest_after < 2:
+            origin = _find_sr_origin_date(roster, staff_name, active_sr_days[0], get_before_shift)
+            win_start, win_end = _sr_window_bounds(origin)
+            spare, hit_unpub = _find_available_sr_day_off(
+                roster, staff_name, origin, {wk_mon}, get_shift, get_before_shift, released_sr
+            )
             if spare is None:
+                unpub_tag = " (window enters unpublished future roster)" if hit_unpub else ""
                 return (
                     False,
                     [
-                        f"{staff_name}: week {wk_mon.isoformat()}..{sun_d.isoformat()} holds SR ({sr_days[0].isoformat()}) "
-                        f"and requires 2 Rest Days; no spare Day Off exists within {SR_RELOCATE_WINDOW_DAYS} days forward of {origin.isoformat()}"
+                        f"{staff_name}: week {wk_mon.isoformat()}..{sun_d.isoformat()} holds SR ({active_sr_days[0].isoformat()}) "
+                        f"and requires 2 Rest Days; no spare Day Off exists in {win_start.isoformat()}..{win_end.isoformat()}{unpub_tag}"
                     ],
                     [],
                 )
             notes.append(
-                f"{staff_name}: SR ({sr_days[0].isoformat()}) can relocate to spare Day Off on {spare.isoformat()} (within 30d forward of {origin.isoformat()})"
+                f"{staff_name}: SR ({active_sr_days[0].isoformat()}) can relocate to spare Day Off on {spare.isoformat()} (within {win_start.isoformat()}..{win_end.isoformat()})"
             )
+
+    new_sr_origins: list[date] = []
+    seen_origins: set[date] = set()
+    for wk_mon in touched_week_mons:
+        sat_d = wk_mon + timedelta(days=5)
+        sun_d = wk_mon + timedelta(days=6)
+        was_sat_night = get_before_shift(sat_d) == "Night" and get_before_shift(sun_d) == "Sleeping"
+        now_sat_night = get_shift(sat_d) == "Night" and get_shift(sun_d) == "Sleeping"
+        if now_sat_night and not was_sat_night and sat_d not in seen_origins:
+            seen_origins.add(sat_d)
+            new_sr_origins.append(sat_d)
+        if sun_d in roster.sat_ph_sundays:
+            was_work = get_before_shift(sun_d) in WORKING_SHIFTS
+            now_work = get_shift(sun_d) in WORKING_SHIFTS
+            if now_work and not was_work and sun_d not in seen_origins:
+                seen_origins.add(sun_d)
+                new_sr_origins.append(sun_d)
+
+    sr_booked_by_origin: dict[date, date] = {}
+    used_sr_weeks: set[date] = set()
+    for origin in new_sr_origins:
+        win_start, win_end = _sr_window_bounds(origin)
+        spare, hit_unpub = _find_available_sr_day_off(
+            roster, staff_name, origin, used_sr_weeks, get_shift, get_before_shift, released_sr
+        )
+        if spare is None:
+            unpub_tag = " (window enters unpublished future roster)" if hit_unpub else ""
+            return (
+                False,
+                [
+                    f"{staff_name}: newly acquired SR shift on {origin.isoformat()} requires a confirmed spare Day Off "
+                    f"within {win_start.isoformat()}..{win_end.isoformat()} (same month backward or +30d forward){unpub_tag}"
+                ],
+                [],
+            )
+        sr_booked_by_origin[origin] = spare
+        used_sr_weeks.add(spare - timedelta(days=spare.weekday()))
 
     streak: list[date] = []
     streaks: list[list[date]] = []
@@ -1138,24 +1323,25 @@ def check_consecutive_days(
                 break
 
         if has_sat_sun_night and length <= 13 and sat_night_date is not None:
-            next_mon = sat_night_date + timedelta(days=2)
-            next_week_days = [next_mon + timedelta(days=i) for i in range(7)]
-            has_sr = any(
-                get_shift(d) == "SR"
-                or any("sr" in n.lower() for n in roster.schedule.get(d, {}).get(staff_name, DayAssignment("Off")).notes)
-                for d in next_week_days
-            )
-            rest_count = sum(1 for d in next_week_days if _is_true_rest_day(roster, staff_name, d, get_shift(d)))
             notes.append(
                 f"{staff_name}: Sat–Sun Night Block exception ({length}d streak around {sat_night_date.isoformat()})"
             )
-            if not has_sr and rest_count < 2:
-                sr_reminders.append(
-                    f"{staff_name} works Sat Night + Sun Sleeping ({sat_night_date.isoformat()}) — remember to book 1 SR (double rest day) within 30 days forward."
-                )
+            booked_day = sr_booked_by_origin.get(sat_night_date)
+            if booked_day is not None:
+                next_mon = sat_night_date + timedelta(days=2)
+                if booked_day < next_mon or booked_day >= next_mon + timedelta(days=7):
+                    sr_reminders.append(
+                        f"{staff_name}: SR for {sat_night_date.isoformat()} Sat Night confirmed on Day Off {booked_day.isoformat()}"
+                    )
             continue
 
         return False, [f"{staff_name}: {length} consecutive working days ({st[0].isoformat()}..{st[-1].isoformat()}) violates <7-day rule"], []
+
+    for origin, booked_day in sr_booked_by_origin.items():
+        if origin in roster.sat_ph_sundays:
+            sr_reminders.append(
+                f"{staff_name}: SR for {origin.isoformat()} Sat-PH Sunday confirmed on Day Off {booked_day.isoformat()}"
+            )
 
     return True, notes, sr_reminders
 
@@ -1309,6 +1495,17 @@ def _score_option(
         score += SCORE_DIRECT_NON_FAVOR_BONUS
     elif is_favor:
         score -= SCORE_FAVOR_PENALTY
+    if category in {
+        "reciprocal_night_block",
+        "reciprocal_night_with_bridge",
+        "night_sr_dayoff_chain",
+        "night_helper_clear",
+        "three_party_hour_bridge",
+        "level3_multiday_96_bridge",
+    }:
+        score += SCORE_NIGHT_FOR_NIGHT_BONUS
+    elif category == "equal_hour_night_combo":
+        score -= SCORE_NON_NIGHT_COMBO_PENALTY
     if consecutive_notes:
         score -= SCORE_EXCEPTION_NOTE_PENALTY
     return round(score, 1)
@@ -1343,9 +1540,18 @@ def _validate_and_make_option(
     prefer: set[str],
     summary: str,
     is_favor: bool = False,
+    allow_cycle_balance: bool = False,
 ) -> SwapOption | None:
-    if not all(f.hours_balanced for f in forms):
-        return None
+    if not allow_cycle_balance:
+        if not all(f.hours_balanced for f in forms):
+            return None
+    else:
+        deltas: dict[str, float] = defaultdict(float)
+        for f in forms:
+            deltas[f.orig_staff] += f.orig_total_after - f.orig_total_before
+            deltas[f.partner_staff] += f.partner_total_after - f.partner_total_before
+        if any(abs(v) > 1e-6 for v in deltas.values()):
+            return None
     all_notes: list[str] = []
     all_sr: list[str] = []
     for st, ov in overrides_by_staff.items():
@@ -1355,7 +1561,11 @@ def _validate_and_make_option(
         all_notes.extend(nts)
         all_sr.extend(srs)
 
-    partners = list(dict.fromkeys(f.partner_staff for f in forms))
+    req_staff = forms[-1].orig_staff if (level >= 2 and not allow_cycle_balance and forms) else (forms[0].orig_staff if forms else "")
+    partners = list(dict.fromkeys(f.partner_staff for f in forms if f.partner_staff != req_staff))
+    for f in forms:
+        if f.orig_staff != req_staff and f.orig_staff not in partners:
+            partners.append(f.orig_staff)
     partner_ov = {p: overrides_by_staff[p] for p in partners if p in overrides_by_staff}
     score = _score_option(
         roster=roster,
@@ -1496,6 +1706,42 @@ def _clone_roster_with_unavailable(
     )
 
 
+def _clone_roster_with_released_sr(
+    roster: RosterData,
+    staff_name: str,
+    released_dates: set[date],
+) -> RosterData:
+    if not released_dates:
+        return roster
+    new_schedule: dict[date, dict[str, DayAssignment]] = {}
+    for dt, day_map in roster.schedule.items():
+        if dt in released_dates and staff_name in day_map and day_map[staff_name].shift == "SR":
+            old = day_map[staff_name]
+            cloned_day = dict(day_map)
+            cloned_day[staff_name] = DayAssignment(
+                shift="Off",
+                is_ph=old.is_ph,
+                is_sat_ph_sunday=old.is_sat_ph_sunday,
+                half_leave=old.half_leave,
+                busy_note=old.busy_note,
+                notes=[n for n in old.notes if "sr" not in n.lower()],
+            )
+            new_schedule[dt] = cloned_day
+        else:
+            new_schedule[dt] = day_map
+    return RosterData(
+        year=roster.year,
+        source_file=roster.source_file,
+        staff=roster.staff,
+        aliases=roster.aliases,
+        ph_dates=roster.ph_dates,
+        schedule=new_schedule,
+        leave_slots=roster.leave_slots,
+        strike_audit=roster.strike_audit,
+        sat_ph_sundays=roster.sat_ph_sundays,
+    )
+
+
 def verify_swap_option(
     roster: RosterData,
     option: SwapOption,
@@ -1508,6 +1754,16 @@ def verify_swap_option(
     failures: list[str] = []
     if not option.forms:
         return False, ["no_forms"]
+
+    planned_overrides: dict[str, dict[date, str]] = defaultdict(dict)
+    for form in option.forms:
+        for row in form.rows:
+            planned_overrides[row.orig_staff][row.dt] = row.orig_after
+            planned_overrides[row.partner_staff][row.dt] = row.partner_after
+    released_sr_by_staff = {
+        st: _released_sr_dates(roster, st, ov)
+        for st, ov in planned_overrides.items()
+    }
 
     final_overrides: dict[str, dict[date, str]] = defaultdict(dict)
     hour_delta_by_staff: dict[str, float] = defaultdict(float)
@@ -1530,10 +1786,12 @@ def verify_swap_option(
                 if raw_rec is None:
                     failures.append(f"unknown_staff:{st}")
                     continue
-                if not raw_rec.is_available_for_work:
+                is_released_sr = raw_rec.shift == "SR" and row.dt in released_sr_by_staff.get(st, set())
+                if not raw_rec.is_available_for_work and not is_released_sr:
                     failures.append(f"unavailable_staff:{st}@{row.dt.isoformat()}({raw_rec.shift})")
-                expected_before = final_overrides[st].get(row.dt, raw_rec.shift)
-                if expected_before != before_sh:
+                raw_eff_before = "Off" if is_released_sr else raw_rec.shift
+                expected_before = final_overrides[st].get(row.dt, raw_eff_before)
+                if expected_before != before_sh and not (is_released_sr and before_sh in {"SR", "Off"} and row.dt not in final_overrides[st]):
                     failures.append(f"stale_slot:{st}@{row.dt.isoformat()}(expected={expected_before},got={before_sh})")
                 if after_sh not in SHIFT_HOURS:
                     failures.append(f"invalid_shift:{after_sh}")
@@ -1554,16 +1812,22 @@ def verify_swap_option(
             if d in final_overrides[staff_name]:
                 return final_overrides[staff_name][d]
             rec = roster.schedule.get(d, {}).get(staff_name)
-            return rec.shift if rec else "Off"
+            if rec is None:
+                return "Off"
+            if rec.shift == "SR" and d in released_sr_by_staff.get(staff_name, set()):
+                return "Off"
+            return rec.shift
 
         check_days: set[date] = set()
         for d in ov:
             check_days.update({d - timedelta(days=1), d, d + timedelta(days=1)})
         for d in sorted(check_days):
+            if d not in roster.schedule:
+                continue
             sh = eff_shift(d)
-            if sh == "Night" and eff_shift(d + timedelta(days=1)) != "Sleeping":
+            if sh == "Night" and (d + timedelta(days=1)) in roster.schedule and eff_shift(d + timedelta(days=1)) != "Sleeping":
                 failures.append(f"broken_night_pair:{st}@{d.isoformat()}")
-            if sh == "Sleeping" and eff_shift(d - timedelta(days=1)) != "Night":
+            if sh == "Sleeping" and (d - timedelta(days=1)) in roster.schedule and eff_shift(d - timedelta(days=1)) != "Night":
                 failures.append(f"orphan_sleeping:{st}@{d.isoformat()}")
 
         ok, msgs, _ = check_consecutive_days(roster, st, ov, list(ov.keys()))
@@ -1700,7 +1964,8 @@ def find_swaps(
     avoid_months: list[str] | str | set[int] | set[tuple[int, int]] | None = None,
     avoid_shifts: list[str] | str | set[str] | None = None,
     window_days: int | None = None,
-    top_n: int = 10,
+    top_n: int = 5,
+    max_level: int | None = None,
 ) -> dict:
     canon = roster.resolve_staff(staff_name)
     if canon is None:
@@ -1730,6 +1995,17 @@ def find_swaps(
     is_sat_ph_sun = target_date in work_roster.sat_ph_sundays
     is_wknd = target_date.weekday() >= 5
 
+    released_target_ov: dict[date, str] = {}
+    if assign.shift in {"Night", "Sleeping"}:
+        dn_tmp = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
+        ds_tmp = dn_tmp + timedelta(days=1)
+        if dn_tmp.weekday() == calendar.SATURDAY and ds_tmp in work_roster.schedule:
+            released_target_ov = {dn_tmp: "Off", ds_tmp: "Off"}
+    elif is_sat_ph_sun and assign.shift in WORKING_SHIFTS:
+        released_target_ov = {target_date: "Off"}
+    canon_released_srs = _released_sr_dates(work_roster, canon, released_target_ov)
+    solve_roster = _clone_roster_with_released_sr(work_roster, canon, canon_released_srs)
+
     result_meta = {
         "staff": canon,
         "target_date": target_date.isoformat(),
@@ -1742,8 +2018,12 @@ def find_swaps(
         "unavailable_dates_count": len(blocked_dates),
         "avoid_months": sorted(f"{yr:04d}-{mo:02d}" for yr, mo in blocked_months),
         "avoid_shifts": sorted(blocked_shifts),
+        "released_sr_dates": sorted(d.isoformat() for d in canon_released_srs),
         "today": eff_today.isoformat(),
+        "effective_max_level": 1 if max_level is None else max_level,
+        "has_more_advanced": False,
         "options": [],
+        "fallbacks": [],
         "notice": "",
     }
 
@@ -1768,40 +2048,12 @@ def find_swaps(
     search_start = max(eff_today, target_date - timedelta(days=window_days))
     search_end = target_date + timedelta(days=window_days)
     candidate_dates = sorted(
-        d for d in work_roster.schedule
+        d for d in solve_roster.schedule
         if search_start <= d <= search_end
         and d >= eff_today
         and (d.year, d.month) not in blocked_months
     )
-    candidates = [s for s in work_roster.staff if s not in avoid_set]
-
-    options: list[SwapOption] = []
-
-    if assign.shift in {"Night", "Sleeping"}:
-        d_night = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
-        d_sleep = d_night + timedelta(days=1)
-        if d_night not in work_roster.schedule or d_sleep not in work_roster.schedule:
-            result_meta["notice"] = f"Cannot resolve full Night+Sleeping pair ({d_night}..{d_sleep}) within this workbook."
-            return result_meta
-        result_meta["coupled_block"] = [d_night.isoformat(), d_sleep.isoformat()]
-        options.extend(
-            _solve_night_block(work_roster, canon, d_night, d_sleep, candidates, candidate_dates, prefer_set, eff_today)
-        )
-
-    elif is_ph or is_sat_ph_sun:
-        options.extend(
-            _solve_ph_giveaway(work_roster, canon, target_date, assign.shift, candidates, prefer_set, is_sat_ph_sun)
-        )
-
-    elif assign.shift in WEEKDAY_SPECIALS and not is_wknd:
-        options.extend(
-            _solve_weekday_special(work_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set)
-        )
-
-    elif is_wknd and assign.shift in WEEKEND_SHIFTS:
-        options.extend(
-            _solve_weekend_shift(work_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set)
-        )
+    candidates = [s for s in solve_roster.staff if s not in avoid_set]
 
     def _matches_user_filters(opt: SwapOption) -> bool:
         for form in opt.forms:
@@ -1814,40 +2066,102 @@ def find_swaps(
                     return False
         return True
 
-    verified_options: list[SwapOption] = []
-    for opt in options:
-        if not _matches_user_filters(opt):
-            continue
-        passed, checks = verify_swap_option(work_roster, opt, eff_today)
-        if passed:
-            opt.verified = True
-            opt.verification_checks = checks
-            verified_options.append(opt)
+    def _run_for_level(cap_lvl: int) -> tuple[list[SwapOption], list[dict]]:
+        raw_opts: list[SwapOption] = []
+        raw_fb: list[dict] = []
+        if assign.shift in {"Night", "Sleeping"}:
+            d_night = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
+            d_sleep = d_night + timedelta(days=1)
+            if d_night not in solve_roster.schedule or d_sleep not in solve_roster.schedule:
+                result_meta["notice"] = f"Cannot resolve full Night+Sleeping pair ({d_night}..{d_sleep}) within this workbook."
+                return [], []
+            result_meta["coupled_block"] = [d_night.isoformat(), d_sleep.isoformat()]
+            n_opts, n_fb = _solve_night_block(
+                solve_roster, canon, d_night, d_sleep, candidates, candidate_dates, prefer_set, eff_today, max_level=cap_lvl
+            )
+            raw_opts.extend(n_opts)
+            raw_fb.extend(n_fb)
+        elif is_ph or is_sat_ph_sun:
+            raw_opts.extend(
+                _solve_ph_giveaway(solve_roster, canon, target_date, assign.shift, candidates, prefer_set, is_sat_ph_sun)
+            )
+        elif assign.shift in WEEKDAY_SPECIALS and not is_wknd:
+            raw_opts.extend(
+                _solve_weekday_special(solve_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set)
+            )
+        elif is_wknd and assign.shift in WEEKEND_SHIFTS:
+            raw_opts.extend(
+                _solve_weekend_shift(solve_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set, max_level=cap_lvl)
+            )
+        ver: list[SwapOption] = []
+        for opt in raw_opts:
+            if opt.level > cap_lvl:
+                continue
+            if not _matches_user_filters(opt):
+                continue
+            passed, checks = verify_swap_option(work_roster, opt, eff_today)
+            if passed:
+                opt.verified = True
+                opt.verification_checks = checks
+                ver.append(opt)
+        return ver, raw_fb
 
-    verified_options.sort(key=lambda o: (o.level, -o.score, o.partners[0] if o.partners else ""))
+    def _dedupe(ver_list: list[SwapOption], cap: int) -> list[SwapOption]:
+        ver_list.sort(key=lambda o: (o.level, -o.score, o.partners[0] if o.partners else ""))
+        out_list: list[SwapOption] = []
+        seen_keys: set[tuple] = set()
+        partner_counts: dict[tuple[int, tuple[str, ...]], int] = defaultdict(int)
+        for opt in ver_list:
+            key = (
+                opt.level,
+                opt.category,
+                tuple(opt.partners),
+                tuple((r.dt, r.orig_after, r.partner_after) for f in opt.forms for r in f.rows),
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            pk = (opt.level, tuple(opt.partners))
+            if partner_counts[pk] >= 2:
+                continue
+            partner_counts[pk] += 1
+            out_list.append(opt)
+            if len(out_list) >= cap:
+                break
+        return out_list
 
-    deduped: list[SwapOption] = []
-    seen_keys: set[tuple] = set()
-    partner_counts: dict[tuple[int, tuple[str, ...]], int] = defaultdict(int)
-    for opt in verified_options:
-        key = (
-            opt.level,
-            opt.category,
-            tuple(opt.partners),
-            tuple((r.dt, r.orig_after, r.partner_after) for f in opt.forms for r in f.rows),
-        )
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        pk = (opt.level, tuple(opt.partners))
-        if partner_counts[pk] >= 2:
-            continue
-        partner_counts[pk] += 1
-        deduped.append(opt)
-        if len(deduped) >= top_n:
-            break
+    if max_level is not None:
+        ver_opts, fallbacks = _run_for_level(max_level)
+        deduped = _dedupe(ver_opts, top_n)
+        result_meta["effective_max_level"] = max_level
+        result_meta["has_more_advanced"] = max_level < 3
+    else:
+        ver_opts, fallbacks = _run_for_level(2)
+        l01 = _dedupe([o for o in ver_opts if o.level <= 1], top_n)
+        if len(l01) >= TARGET_MIN_OPTIONS and not prefer_set:
+            deduped = l01
+            result_meta["effective_max_level"] = 1
+            result_meta["has_more_advanced"] = True
+        else:
+            deduped = _dedupe(ver_opts, top_n)
+            result_meta["effective_max_level"] = 2
+            result_meta["has_more_advanced"] = True
+            if len(deduped) < TARGET_MIN_OPTIONS:
+                ver_opts3, fallbacks = _run_for_level(3)
+                deduped = _dedupe(ver_opts3, top_n)
+                result_meta["effective_max_level"] = 3
+                result_meta["has_more_advanced"] = False
 
     result_meta["options"] = deduped
+    if len(deduped) < TARGET_MIN_OPTIONS and fallbacks:
+        seen_fb: set[tuple] = set()
+        uniq_fb: list[dict] = []
+        for fb in fallbacks:
+            k = (fb.get("partner"), tuple(fb.get("dates", [])))
+            if k not in seen_fb:
+                seen_fb.add(k)
+                uniq_fb.append(fb)
+        result_meta["fallbacks"] = uniq_fb[:3]
     return result_meta
 
 
@@ -2078,6 +2392,226 @@ def _solve_weekday_special(
     return out
 
 
+def _find_sr_creator_step(
+    roster: RosterData,
+    staff_needing_sr: str,
+    origin_date: date,
+    candidates: list[str],
+    candidate_dates: list[date],
+    existing_ov: dict[date, str],
+    excluded_staff: set[str],
+) -> tuple[str, date, date, SwapForm, dict[str, dict[date, str]]] | None:
+    win_start, win_end = _sr_window_bounds(origin_date)
+    origin_wk_mon = origin_date - timedelta(days=origin_date.weekday())
+    cutoff = _published_roster_cutoff(roster)
+    wknd_pool = [
+        d for d in candidate_dates
+        if d.weekday() >= 5 and d not in roster.ph_dates and d not in roster.sat_ph_sundays
+        and (cutoff is None or d <= cutoff)
+    ]
+
+    sr_window_wknds = [
+        d for d in wknd_pool
+        if win_start <= d <= win_end
+        and (d - timedelta(days=d.weekday())) != origin_wk_mon
+        and d not in existing_ov
+    ]
+
+    for d_clear in sr_window_wknds:
+        rec = roster.schedule[d_clear][staff_needing_sr]
+        if not rec.is_available_for_work or rec.shift not in WEEKEND_SHIFTS:
+            continue
+        wk_mon = d_clear - timedelta(days=d_clear.weekday())
+        wk_days = [wk_mon + timedelta(days=i) for i in range(7)]
+        if (wk_mon + timedelta(days=5)) not in roster.schedule or (wk_mon + timedelta(days=6)) not in roster.schedule:
+            continue
+        rest_if_cleared = sum(
+            1 for wd in wk_days
+            if wd in roster.schedule and _is_true_rest_day(
+                roster,
+                staff_needing_sr,
+                wd,
+                "Off" if wd == d_clear else existing_ov.get(wd, roster.schedule[wd][staff_needing_sr].shift),
+            )
+        )
+        if rest_if_cleared < 2:
+            continue
+
+        clear_sh = rec.shift
+        clear_h = rec.hours
+        for helper in candidates:
+            if helper == staff_needing_sr or helper in excluded_staff:
+                continue
+            if not _staff_can_swap_day(roster, helper, d_clear, "Off"):
+                continue
+            for d_pay in wknd_pool:
+                if d_pay == d_clear or d_pay in existing_ov:
+                    continue
+                if (d_pay - timedelta(days=d_pay.weekday())) in {wk_mon, origin_wk_mon}:
+                    continue
+                h_rec = roster.schedule[d_pay][helper]
+                if not h_rec.is_available_for_work or h_rec.shift not in WEEKEND_SHIFTS:
+                    continue
+                if abs(h_rec.hours - clear_h) > 1e-6:
+                    continue
+                if not _staff_can_swap_day(roster, staff_needing_sr, d_pay, "Off"):
+                    continue
+                test_need_ov = {**existing_ov, d_clear: "Off", d_pay: h_rec.shift}
+                ok_n, _, _ = check_consecutive_days(roster, staff_needing_sr, test_need_ov, list(test_need_ov.keys()))
+                if not ok_n:
+                    continue
+                helper_ov = {d_clear: clear_sh, d_pay: "Off"}
+                ok_h, _, _ = check_consecutive_days(roster, helper, helper_ov, [d_clear, d_pay])
+                if not ok_h:
+                    continue
+                form_sr = _build_form(
+                    roster,
+                    staff_needing_sr,
+                    helper,
+                    [(d_clear, "Off", clear_sh), (d_pay, h_rec.shift, "Off")],
+                )
+                return helper, d_clear, d_pay, form_sr, {
+                    staff_needing_sr: {d_clear: "Off", d_pay: h_rec.shift},
+                    helper: helper_ov,
+                }
+    return None
+
+
+def _find_three_party_hour_bridge(
+    roster: RosterData,
+    staff_owing: str,
+    staff_owed: str,
+    gap_h: float,
+    candidates: list[str],
+    candidate_dates: list[date],
+    base_ov_by_staff: dict[str, dict[date, str]],
+) -> tuple[str, date, date, str, str, SwapForm, SwapForm, dict[str, dict[date, str]]] | None:
+    cutoff = _published_roster_cutoff(roster)
+    wknd_dates = [
+        d for d in candidate_dates
+        if d.weekday() >= 5 and d not in roster.ph_dates and d not in roster.sat_ph_sundays
+        and (cutoff is None or d <= cutoff)
+    ]
+    owing_base = base_ov_by_staff.get(staff_owing, {})
+    owed_base = base_ov_by_staff.get(staff_owed, {})
+
+    def _eff_owed_shift(d: date) -> tuple[bool, str, float]:
+        if d in owed_base:
+            sh = owed_base[d]
+            if sh in WEEKEND_SHIFTS:
+                h = shift_hours(sh, d in roster.ph_dates, d in roster.sat_ph_sundays)
+                return True, sh, h
+            return False, sh, 0.0
+        rec = roster.schedule[d][staff_owed]
+        if rec.is_available_for_work and rec.shift in WEEKEND_SHIFTS:
+            return True, rec.shift, rec.hours
+        return False, rec.shift, 0.0
+
+    def _eff_owing_is_off(d: date) -> bool:
+        if d in owing_base:
+            return owing_base[d] == "Off"
+        return _staff_can_swap_day(roster, staff_owing, d, "Off")
+
+    owed_shifts: list[tuple[date, str]] = []
+    for d in wknd_dates:
+        ok_sh, sh, h = _eff_owed_shift(d)
+        if ok_sh and abs(h - gap_h) < 1e-6:
+            owed_shifts.append((d, sh))
+    if not owed_shifts:
+        return None
+
+    for helper in candidates:
+        if helper in {staff_owing, staff_owed}:
+            continue
+        helper_shifts = [
+            (d, roster.schedule[d][helper].shift)
+            for d in wknd_dates
+            if roster.schedule[d][helper].is_available_for_work
+            and roster.schedule[d][helper].shift in WEEKEND_SHIFTS
+            and abs(roster.schedule[d][helper].hours - gap_h) < 1e-6
+            and _eff_owing_is_off(d)
+        ]
+        if not helper_shifts:
+            continue
+        for d_take, take_sh in helper_shifts:
+            for d_give, give_sh in owed_shifts:
+                if d_give == d_take:
+                    continue
+                if not _staff_can_swap_day(roster, helper, d_give, "Off"):
+                    continue
+                helper_ov = {d_take: "Off", d_give: give_sh}
+                ok_h, _, _ = check_consecutive_days(roster, helper, helper_ov, [d_take, d_give])
+                if not ok_h:
+                    continue
+                owing_ov = {**owing_base, d_take: take_sh}
+                ok_ow, _, _ = check_consecutive_days(roster, staff_owing, owing_ov, list(owing_ov.keys()))
+                if not ok_ow:
+                    continue
+                owed_ov = {**owed_base, d_give: "Off"}
+                ok_od, _, _ = check_consecutive_days(roster, staff_owed, owed_ov, list(owed_ov.keys()))
+                if not ok_od:
+                    continue
+                take_h = shift_hours(take_sh, d_take in roster.ph_dates, d_take in roster.sat_ph_sundays)
+                give_h = shift_hours(give_sh, d_give in roster.ph_dates, d_give in roster.sat_ph_sundays)
+                f_owing_c = SwapForm(
+                    orig_staff=staff_owing,
+                    partner_staff=helper,
+                    rows=[SwapRow(d_take, staff_owing, "Off", take_sh, 0.0, helper, take_sh, "Off", take_h)],
+                    orig_total_before=0.0,
+                    orig_total_after=take_h,
+                    partner_total_before=take_h,
+                    partner_total_after=0.0,
+                    hours_balanced=False,
+                )
+                f_owed_c = SwapForm(
+                    orig_staff=staff_owed,
+                    partner_staff=helper,
+                    rows=[SwapRow(d_give, staff_owed, give_sh, "Off", give_h, helper, "Off", give_sh, 0.0)],
+                    orig_total_before=give_h,
+                    orig_total_after=0.0,
+                    partner_total_before=0.0,
+                    partner_total_after=give_h,
+                    hours_balanced=False,
+                )
+                return (
+                    helper,
+                    d_take,
+                    d_give,
+                    take_sh,
+                    give_sh,
+                    f_owing_c,
+                    f_owed_c,
+                    {
+                        staff_owing: {d_take: take_sh},
+                        staff_owed: {d_give: "Off"},
+                        helper: helper_ov,
+                    },
+                )
+    return None
+
+
+def _find_multiday_96_bridge(
+    roster: RosterData,
+    staff_owing: str,
+    staff_owed: str,
+    gap_h: float,
+    candidate_dates: list[date],
+    occupied_dates: set[date],
+) -> list[tuple[date, str, str]] | None:
+    count = int(round(gap_h))
+    if count <= 0 or count > 6 or abs(gap_h - count) > 1e-6:
+        return None
+    legs: list[tuple[date, str, str]] = []
+    for d in candidate_dates:
+        if d in occupied_dates or d.weekday() >= 5 or d in roster.ph_dates:
+            continue
+        if _staff_can_swap_day(roster, staff_owed, d, "9-6") and _staff_can_swap_day(roster, staff_owing, d, "9-5"):
+            legs.append((d, "9-6", "9-5"))
+            if len(legs) == count:
+                return legs
+    return None
+
+
 def _solve_night_block(
     roster: RosterData,
     canon: str,
@@ -2087,12 +2621,20 @@ def _solve_night_block(
     candidate_dates: list[date],
     prefer_set: set[str],
     eff_today: date,
-) -> list[SwapOption]:
+    max_level: int = 2,
+) -> tuple[list[SwapOption], list[dict]]:
     out: list[SwapOption] = []
+    fallbacks: list[dict] = []
     h1 = shift_hours("Night", d_night in roster.ph_dates, d_night in roster.sat_ph_sundays)
     h2 = shift_hours("Sleeping", d_sleep in roster.ph_dates, d_sleep in roster.sat_ph_sundays)
     total_h = h1 + h2
     pat_cls = _night_pattern_class(d_night)
+    cutoff = _published_roster_cutoff(roster)
+    wknd_dates = [
+        d for d in candidate_dates
+        if d.weekday() >= 5 and d not in roster.ph_dates and d not in roster.sat_ph_sundays
+        and (cutoff is None or d <= cutoff)
+    ]
 
     if total_h == 0.0:
         for p in candidates:
@@ -2113,7 +2655,7 @@ def _solve_night_block(
             )
             if opt:
                 out.append(opt)
-        return out
+        return out, fallbacks
 
     if abs(total_h - 12.0) < 1e-6:
         for p in candidates:
@@ -2136,12 +2678,16 @@ def _solve_night_block(
                     payback_dates=[],
                     prefer=prefer_set,
                     summary=(
-                        f"Same-dates 12h direct swap with {p}: {p} takes your {d_night.isoformat()} Night + {d_sleep.isoformat()} Sleeping (12h), "
-                        f"you take {p}'s {r1.shift} + {r2.shift} (12h) — no future payback needed."
+                        f"Same-dates 12h non-Night combo with {p}: {p} covers {d_night.isoformat()}–{d_sleep.isoformat()} Night+Sleeping (12h), "
+                        f"you cover {p}'s {r1.shift} + {r2.shift} (12h)."
                     ),
                 )
                 if opt:
                     out.append(opt)
+
+    l2_added = 0
+    l3_added = 0
+    ordered_candidates = sorted(candidates, key=lambda x: (x not in prefer_set, x))
 
     for d2_n in candidate_dates:
         d2_s = d2_n + timedelta(days=1)
@@ -2156,52 +2702,368 @@ def _solve_night_block(
         if total_h == 12.0 and _night_pattern_class(d2_n) != pat_cls:
             continue
 
-        for p in candidates:
+        for p in ordered_candidates:
             if not (_staff_can_swap_day(roster, p, d2_n, "Night") and _staff_can_swap_day(roster, p, d2_s, "Sleeping")):
                 continue
-            p_r1 = roster.schedule[d_night][p]
-            p_r2 = roster.schedule[d_sleep][p]
-            a_r1 = roster.schedule[d2_n][canon]
-            a_r2 = roster.schedule[d2_s][canon]
+            p_released_sr = (
+                _released_sr_dates(roster, p, {d2_n: "Off", d2_s: "Off"})
+                if d2_n.weekday() == calendar.SATURDAY
+                else set()
+            )
+            p_work = _clone_roster_with_released_sr(roster, p, p_released_sr) if p_released_sr else roster
+            p_r1 = p_work.schedule[d_night][p]
+            p_r2 = p_work.schedule[d_sleep][p]
+            a_r1 = p_work.schedule[d2_n][canon]
+            a_r2 = p_work.schedule[d2_s][canon]
             if not (p_r1.is_available_for_work and p_r2.is_available_for_work and a_r1.is_available_for_work and a_r2.is_available_for_work):
                 continue
             if any(x.shift in {"Night", "Sleeping"} for x in (p_r1, p_r2, a_r1, a_r2)):
                 continue
-            if abs((p_r1.hours + p_r2.hours) - (a_r1.hours + a_r2.hours)) > 1e-6:
-                continue
-            form = _build_form(
-                roster,
-                canon,
-                p,
-                [
-                    (d_night, p_r1.shift, "Night"),
-                    (d_sleep, p_r2.shift, "Sleeping"),
-                    (d2_n, "Night", a_r1.shift),
-                    (d2_s, "Sleeping", a_r2.shift),
-                ],
-            )
-            ov = {
-                canon: {d_night: p_r1.shift, d_sleep: p_r2.shift, d2_n: "Night", d2_s: "Sleeping"},
-                p: {d_night: "Night", d_sleep: "Sleeping", d2_n: a_r1.shift, d2_s: a_r2.shift},
-            }
-            opt = _validate_and_make_option(
-                roster=roster,
-                level=1,
-                category="reciprocal_night_block",
-                target_date=d_night,
-                forms=[form],
-                overrides_by_staff=ov,
-                payback_dates=[d2_n],
-                prefer=prefer_set,
-                summary=(
-                    f"Reciprocal Night+Sleeping swap with {p}: {p} covers {d_night.isoformat()}–{d_sleep.isoformat()} ({int(h1)}+{int(h2)}h), "
-                    f"you cover {p}'s {d2_n.isoformat()}–{d2_s.isoformat()} ({int(c_h1)}+{int(c_h2)}h)."
-                ),
-            )
-            if opt:
-                out.append(opt)
 
-    return out
+            hour_diff = (p_r1.hours + p_r2.hours) - (a_r1.hours + a_r2.hours)
+            base_legs = [
+                (d_night, p_r1.shift, "Night"),
+                (d_sleep, p_r2.shift, "Sleeping"),
+                (d2_n, "Night", a_r1.shift),
+                (d2_s, "Sleeping", a_r2.shift),
+            ]
+            base_canon_ov = {d_night: p_r1.shift, d_sleep: p_r2.shift, d2_n: "Night", d2_s: "Sleeping"}
+            base_p_ov = {d_night: "Night", d_sleep: "Sleeping", d2_n: a_r1.shift, d2_s: a_r2.shift}
+
+            if abs(hour_diff) < 1e-6:
+                form = _build_form(p_work, canon, p, base_legs)
+                ov = {canon: base_canon_ov, p: base_p_ov}
+                opt = _validate_and_make_option(
+                    roster=p_work,
+                    level=1,
+                    category="reciprocal_night_block",
+                    target_date=d_night,
+                    forms=[form],
+                    overrides_by_staff=ov,
+                    payback_dates=[d2_n],
+                    prefer=prefer_set,
+                    summary=(
+                        f"Reciprocal Night+Sleeping swap with {p}: {p} covers {d_night.isoformat()}–{d_sleep.isoformat()} ({int(h1)}+{int(h2)}h), "
+                        f"you cover {p}'s {d2_n.isoformat()}–{d2_s.isoformat()} ({int(c_h1)}+{int(c_h2)}h)."
+                    ),
+                )
+                if opt:
+                    out.append(opt)
+                    continue
+
+                if max_level >= 2 and l2_added < MAX_LEVEL2_NIGHT_OPTIONS:
+                    ok_c, msgs_c, _ = check_consecutive_days(p_work, canon, base_canon_ov, list(base_canon_ov.keys()))
+                    ok_p, msgs_p, _ = check_consecutive_days(p_work, p, base_p_ov, list(base_p_ov.keys()))
+                    sr_fail_c = (not ok_c) and all("confirmed spare Day Off" in m for m in msgs_c)
+                    sr_fail_p = (not ok_p) and all("confirmed spare Day Off" in m for m in msgs_p)
+                    if (sr_fail_c or ok_c) and (sr_fail_p or ok_p) and (sr_fail_c or sr_fail_p):
+                        extra_forms: list[SwapForm] = []
+                        merged_ov: dict[str, dict[date, str]] = {canon: dict(base_canon_ov), p: dict(base_p_ov)}
+                        extra_notes: list[str] = []
+                        extra_paybacks: list[date] = [d2_n]
+                        used_helpers: set[str] = {canon, p}
+                        feasible = True
+                        if sr_fail_p:
+                            step_p = _find_sr_creator_step(p_work, p, d_night, ordered_candidates, candidate_dates, merged_ov[p], used_helpers)
+                            if step_p:
+                                h_p, dc_p, dp_p, f_p, ov_p = step_p
+                                extra_forms.append(f_p)
+                                merged_ov[p].update(ov_p[p])
+                                merged_ov[h_p] = ov_p[h_p]
+                                used_helpers.add(h_p)
+                                extra_paybacks.append(dp_p)
+                                extra_notes.append(f"{h_p} covers {p}'s {dc_p.isoformat()} to create SR Day Off (payback {dp_p.isoformat()})")
+                            else:
+                                feasible = False
+                        if feasible and sr_fail_c:
+                            step_c = _find_sr_creator_step(p_work, canon, d2_n, ordered_candidates, candidate_dates, merged_ov[canon], used_helpers)
+                            if step_c:
+                                h_c, dc_c, dp_c, f_c, ov_c = step_c
+                                extra_forms.append(f_c)
+                                merged_ov[canon].update(ov_c[canon])
+                                merged_ov[h_c] = ov_c[h_c]
+                                extra_paybacks.append(dp_c)
+                                extra_notes.append(f"{h_c} covers your {dc_c.isoformat()} to create SR Day Off (payback {dp_c.isoformat()})")
+                            else:
+                                feasible = False
+                        if feasible and extra_forms:
+                            opt_sr = _validate_and_make_option(
+                                roster=p_work,
+                                level=2,
+                                category="night_sr_dayoff_chain",
+                                target_date=d_night,
+                                forms=extra_forms + [form],
+                                overrides_by_staff=merged_ov,
+                                payback_dates=extra_paybacks,
+                                prefer=prefer_set,
+                                summary=(
+                                    f"Multi-step Night+Sleeping + SR Day Off swap with {p}: "
+                                    f"{'; '.join(extra_notes)}; then swap {d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()}."
+                                ),
+                            )
+                            if opt_sr:
+                                out.append(opt_sr)
+                                l2_added += 1
+                                continue
+                        elif any("unpublished future roster" in m for m in msgs_c + msgs_p):
+                            fallbacks.append({
+                                "category": "pending_next_roster_fallback",
+                                "partner": p,
+                                "dates": [d_night.isoformat(), d_sleep.isoformat(), d2_n.isoformat(), d2_s.isoformat()],
+                                "reason": "30-day SR window extends into unpublished future roster month",
+                                "verified": False,
+                            })
+                continue
+
+            if p_r1.shift == "9-9" and a_r1.shift == "Off" and a_r2.shift == "Off" and max_level >= 2 and l2_added < MAX_LEVEL2_NIGHT_OPTIONS:
+                f_main_99 = SwapForm(
+                    orig_staff=canon,
+                    partner_staff=p,
+                    rows=[
+                        SwapRow(d_night, canon, "Night", "Off", h1, p, "Off", "Night", 0.0),
+                        SwapRow(d_sleep, canon, "Sleeping", "Off", h2, p, "Off", "Sleeping", 0.0),
+                        SwapRow(d2_n, canon, "Off", "Night", 0.0, p, "Night", "Off", c_h1),
+                        SwapRow(d2_s, canon, "Off", "Sleeping", 0.0, p, "Sleeping", "Off", c_h2),
+                    ],
+                    orig_total_before=12.0, orig_total_after=12.0,
+                    partner_total_before=12.0, partner_total_after=12.0,
+                    hours_balanced=True,
+                )
+                for helper in ordered_candidates:
+                    if helper in {canon, p}:
+                        continue
+                    if not _staff_can_swap_day(p_work, helper, d_night, "Off"):
+                        continue
+                    helper_matched = False
+                    for d_h in wknd_dates:
+                        if d_h in {d_night, d_sleep, d2_n, d2_s}:
+                            continue
+                        h_rec = p_work.schedule[d_h][helper]
+                        if not h_rec.is_available_for_work or h_rec.shift != "9-9":
+                            continue
+                        if not _staff_can_swap_day(p_work, p, d_h, "Off"):
+                            continue
+                        f_clear = _build_form(p_work, p, helper, [(d_night, "Off", "9-9"), (d_h, "9-9", "Off")])
+                        ov_clr = {
+                            canon: {d_night: "Off", d_sleep: "Off", d2_n: "Night", d2_s: "Sleeping"},
+                            p: {d_night: "Night", d_sleep: "Sleeping", d2_n: "Off", d2_s: "Off", d_h: "9-9"},
+                            helper: {d_night: "9-9", d_h: "Off"},
+                        }
+                        opt_clr = _validate_and_make_option(
+                            roster=p_work,
+                            level=2,
+                            category="night_helper_clear",
+                            target_date=d_night,
+                            forms=[f_clear, f_main_99],
+                            overrides_by_staff=ov_clr,
+                            payback_dates=[d2_n, d_h],
+                            prefer=prefer_set,
+                            summary=(
+                                f"2-step Night swap via {helper} & {p}: Step 1 {helper} swaps {p}'s {d_night.isoformat()} 9-9 with {d_h.isoformat()}; "
+                                f"Step 2 reciprocal Night+Sleeping swap ({d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()})."
+                            ),
+                        )
+                        if opt_clr:
+                            out.append(opt_clr)
+                            l2_added += 1
+                            helper_matched = True
+                            break
+                    if not helper_matched and l2_added < MAX_LEVEL2_NIGHT_OPTIONS:
+                        h8_list = [
+                            (d, p_work.schedule[d][helper].shift)
+                            for d in wknd_dates
+                            if d not in {d_night, d_sleep, d2_n, d2_s}
+                            and p_work.schedule[d][helper].is_available_for_work
+                            and p_work.schedule[d][helper].shift in WEEKEND_SHIFTS
+                            and abs(p_work.schedule[d][helper].hours - 8.0) < 1e-6
+                            and _staff_can_swap_day(p_work, p, d, "Off")
+                        ]
+                        h4_list = [
+                            (d, p_work.schedule[d][helper].shift)
+                            for d in wknd_dates
+                            if d not in {d_night, d_sleep, d2_n, d2_s}
+                            and p_work.schedule[d][helper].is_available_for_work
+                            and p_work.schedule[d][helper].shift in WEEKEND_SHIFTS
+                            and abs(p_work.schedule[d][helper].hours - 4.0) < 1e-6
+                            and _staff_can_swap_day(p_work, p, d, "Off")
+                        ]
+                        for d8, sh8 in h8_list:
+                            for d4, sh4 in h4_list:
+                                if d8 == d4:
+                                    continue
+                                f_clear = _build_form(
+                                    p_work,
+                                    p,
+                                    helper,
+                                    [(d_night, "Off", "9-9"), (d8, sh8, "Off"), (d4, sh4, "Off")],
+                                )
+                                ov_clr = {
+                                    canon: {d_night: "Off", d_sleep: "Off", d2_n: "Night", d2_s: "Sleeping"},
+                                    p: {d_night: "Night", d_sleep: "Sleeping", d2_n: "Off", d2_s: "Off", d8: sh8, d4: sh4},
+                                    helper: {d_night: "9-9", d8: "Off", d4: "Off"},
+                                }
+                                opt_clr = _validate_and_make_option(
+                                    roster=p_work,
+                                    level=2,
+                                    category="night_helper_clear",
+                                    target_date=d_night,
+                                    forms=[f_clear, f_main_99],
+                                    overrides_by_staff=ov_clr,
+                                    payback_dates=[d2_n, d8, d4],
+                                    prefer=prefer_set,
+                                    summary=(
+                                        f"2-step Night swap via {helper} & {p}: Step 1 {helper} takes {p}'s {d_night.isoformat()} 9-9 (12h) "
+                                        f"for {d8.isoformat()} {sh8} + {d4.isoformat()} {sh4}; "
+                                        f"Step 2 reciprocal Night+Sleeping swap ({d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()})."
+                                    ),
+                                )
+                                if opt_clr:
+                                    out.append(opt_clr)
+                                    l2_added += 1
+                                    helper_matched = True
+                                    break
+                            if helper_matched:
+                                break
+                    if l2_added >= MAX_LEVEL2_NIGHT_OPTIONS:
+                        break
+                continue
+
+            if abs(hour_diff) not in {4.0, 8.0}:
+                continue
+
+            gap_mag = abs(hour_diff)
+            canon_owes_p = hour_diff < 0
+            occupied = {d_night, d_sleep, d2_n, d2_s}
+            found_l1_bridge = False
+            for d_bal in wknd_dates:
+                if d_bal in occupied:
+                    continue
+                if canon_owes_p:
+                    if not (_staff_can_swap_day(p_work, canon, d_bal, "Off") and p_work.schedule[d_bal][p].is_available_for_work and abs(p_work.schedule[d_bal][p].hours - gap_mag) < 1e-6 and p_work.schedule[d_bal][p].shift in WEEKEND_SHIFTS):
+                        continue
+                    b_sh = p_work.schedule[d_bal][p].shift
+                    bal_leg = (d_bal, b_sh, "Off")
+                    c_ov = {**base_canon_ov, d_bal: b_sh}
+                    p_ov = {**base_p_ov, d_bal: "Off"}
+                else:
+                    if not (_staff_can_swap_day(p_work, p, d_bal, "Off") and p_work.schedule[d_bal][canon].is_available_for_work and abs(p_work.schedule[d_bal][canon].hours - gap_mag) < 1e-6 and p_work.schedule[d_bal][canon].shift in WEEKEND_SHIFTS):
+                        continue
+                    c_sh = p_work.schedule[d_bal][canon].shift
+                    bal_leg = (d_bal, "Off", c_sh)
+                    c_ov = {**base_canon_ov, d_bal: "Off"}
+                    p_ov = {**base_p_ov, d_bal: c_sh}
+                form_b = _build_form(p_work, canon, p, base_legs + [bal_leg])
+                opt_b = _validate_and_make_option(
+                    roster=p_work,
+                    level=1,
+                    category="reciprocal_night_with_bridge",
+                    target_date=d_night,
+                    forms=[form_b],
+                    overrides_by_staff={canon: c_ov, p: p_ov},
+                    payback_dates=[d2_n, d_bal],
+                    prefer=prefer_set,
+                    summary=(
+                        f"Reciprocal Night+Sleeping swap with {p} + {int(gap_mag)}h balance on {d_bal.isoformat()}: "
+                        f"{d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()}."
+                    ),
+                )
+                if opt_b:
+                    out.append(opt_b)
+                    found_l1_bridge = True
+                    break
+            if found_l1_bridge:
+                continue
+
+            found_l2_bridge = False
+            if max_level >= 2 and l2_added < MAX_LEVEL2_NIGHT_OPTIONS:
+                owing = canon if canon_owes_p else p
+                owed = p if canon_owes_p else canon
+                bridge = _find_three_party_hour_bridge(
+                    p_work,
+                    owing,
+                    owed,
+                    gap_mag,
+                    ordered_candidates,
+                    candidate_dates,
+                    {canon: base_canon_ov, p: base_p_ov},
+                )
+                if bridge:
+                    helper, d_take, d_give, take_sh, give_sh, f_ow_c, f_od_c, ov_br = bridge
+                    f_main_raw = _build_form(p_work, canon, p, base_legs)
+                    ov_3p = {
+                        canon: {**base_canon_ov, **ov_br.get(canon, {})},
+                        p: {**base_p_ov, **ov_br.get(p, {})},
+                        helper: ov_br[helper],
+                    }
+                    opt_3p = _validate_and_make_option(
+                        roster=p_work,
+                        level=2,
+                        category="three_party_hour_bridge",
+                        target_date=d_night,
+                        forms=[f_main_raw, f_ow_c, f_od_c],
+                        overrides_by_staff=ov_3p,
+                        payback_dates=[d2_n, d_take, d_give],
+                        prefer=prefer_set,
+                        summary=(
+                            f"3-staff Night swap ({p} & {helper}): swap {d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()} with {p}, "
+                            f"and balance {int(gap_mag)}h via {helper} ({d_take.isoformat()} {take_sh} / {d_give.isoformat()} {give_sh})."
+                        ),
+                        allow_cycle_balance=True,
+                    )
+                    if opt_3p:
+                        out.append(opt_3p)
+                        l2_added += 1
+                        found_l2_bridge = True
+
+            found_l3_bridge = False
+            if not found_l2_bridge and max_level >= 3 and l3_added < MAX_LEVEL3_OPTIONS and abs(gap_mag - 4.0) < 1e-6:
+                owing = canon if canon_owes_p else p
+                owed = p if canon_owes_p else canon
+                legs_96 = _find_multiday_96_bridge(p_work, owing, owed, gap_mag, candidate_dates, occupied)
+                if legs_96:
+                    extra_legs = [
+                        (d, oa, pa) if canon_owes_p else (d, pa, oa)
+                        for d, oa, pa in legs_96
+                    ]
+                    form_l3 = _build_form(p_work, canon, p, base_legs + extra_legs)
+                    c_ov3 = dict(base_canon_ov)
+                    p_ov3 = dict(base_p_ov)
+                    for d, oa, pa in extra_legs:
+                        c_ov3[d] = oa
+                        p_ov3[d] = pa
+                    opt_l3 = _validate_and_make_option(
+                        roster=p_work,
+                        level=3,
+                        category="level3_multiday_96_bridge",
+                        target_date=d_night,
+                        forms=[form_l3],
+                        overrides_by_staff={canon: c_ov3, p: p_ov3},
+                        payback_dates=[d2_n] + [d for d, _, _ in extra_legs],
+                        prefer=prefer_set,
+                        summary=(
+                            f"Multi-day Night swap with {p}: {d_night.isoformat()}–{d_sleep.isoformat()} ↔ {d2_n.isoformat()}–{d2_s.isoformat()}, "
+                            f"balancing 4h via four weekday 9-6 ↔ 9-5 swaps ({', '.join(d.strftime('%d/%m') for d, _, _ in extra_legs)})."
+                        ),
+                    )
+                    if opt_l3:
+                        out.append(opt_l3)
+                        l3_added += 1
+                        found_l3_bridge = True
+
+            if not found_l2_bridge and not found_l3_bridge:
+                ok_c, _, _ = check_consecutive_days(p_work, canon, base_canon_ov, list(base_canon_ov.keys()))
+                ok_p, _, _ = check_consecutive_days(p_work, p, base_p_ov, list(base_p_ov.keys()))
+                if ok_c and ok_p:
+                    fallbacks.append({
+                        "category": "pending_next_roster_fallback",
+                        "partner": p,
+                        "dates": [d_night.isoformat(), d_sleep.isoformat(), d2_n.isoformat(), d2_s.isoformat()],
+                        "hour_gap": hour_diff,
+                        "reason": f"Rest & SR pass; {int(gap_mag)}h hour gap cannot close in current published roster (defer to next roster)",
+                        "verified": False,
+                    })
+
+    return out, fallbacks
 
 
 def _solve_weekend_shift(
@@ -2212,6 +3074,7 @@ def _solve_weekend_shift(
     candidates: list[str],
     candidate_dates: list[date],
     prefer_set: set[str],
+    max_level: int = 2,
 ) -> list[SwapOption]:
     out: list[SwapOption] = []
     sh_h = SHIFT_HOURS[shift_code]
@@ -2405,6 +3268,41 @@ def _solve_weekend_shift(
                 out.append(opt)
                 break
 
+    if max_level >= 3 and abs(sh_h - 4.0) < 1e-6:
+        l3_cnt = 0
+        for p in sorted(candidates, key=lambda x: (x not in prefer_set, x)):
+            if not _staff_can_swap_day(roster, p, target_date, "Off"):
+                continue
+            legs_96 = _find_multiday_96_bridge(roster, canon, p, 4.0, candidate_dates, {target_date})
+            if not legs_96:
+                continue
+            all_legs = [(target_date, "Off", shift_code)] + legs_96
+            form_l3 = _build_form(roster, canon, p, all_legs)
+            c_ov = {target_date: "Off"}
+            p_ov = {target_date: shift_code}
+            for d, oa, pa in legs_96:
+                c_ov[d] = oa
+                p_ov[d] = pa
+            opt_l3 = _validate_and_make_option(
+                roster=roster,
+                level=3,
+                category="level3_multiday_96_bridge",
+                target_date=target_date,
+                forms=[form_l3],
+                overrides_by_staff={canon: c_ov, p: p_ov},
+                payback_dates=[d for d, _, _ in legs_96],
+                prefer=prefer_set,
+                summary=(
+                    f"Multi-day 4h swap with {p}: {p} covers your {target_date.isoformat()} 9-1 (4h); "
+                    f"you take {p}'s four weekday 9-6 shifts ({', '.join(d.strftime('%d/%m') for d, _, _ in legs_96)}) (+4h)."
+                ),
+            )
+            if opt_l3:
+                out.append(opt_l3)
+                l3_cnt += 1
+                if l3_cnt >= MAX_LEVEL3_OPTIONS:
+                    break
+
     return out
 
 
@@ -2469,6 +3367,76 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+SESSION_RESET_KEYS = ("pending_swaps", "unavailable", "avoid_months", "avoid_shifts", "prefer", "avoid")
+
+
+def _apply_pending_swaps(roster: RosterData, pending_swaps: list[dict]) -> RosterData:
+    if not pending_swaps:
+        return roster
+    cur_roster = roster
+    for entry in pending_swaps:
+        orig = cur_roster.resolve_staff(str(entry.get("orig_staff", "")))
+        partner = cur_roster.resolve_staff(str(entry.get("partner_staff", "")))
+        legs_raw = entry.get("legs") or []
+        if not orig or not partner or not legs_raw:
+            continue
+        ov_orig: dict[date, str] = {}
+        ov_partner: dict[date, str] = {}
+        for leg in legs_raw:
+            dt = _parse_user_date(str(leg["date"]))
+            if dt not in cur_roster.schedule:
+                continue
+            ov_orig[dt] = str(leg["orig_after"])
+            ov_partner[dt] = str(leg["partner_after"])
+        if not ov_orig:
+            continue
+        for st, ov in ((orig, ov_orig), (partner, ov_partner)):
+            rel = _released_sr_dates(cur_roster, st, ov)
+            if rel:
+                cur_roster = _clone_roster_with_released_sr(cur_roster, st, rel)
+        new_schedule: dict[date, dict[str, DayAssignment]] = {}
+        for dt, day_map in cur_roster.schedule.items():
+            if dt in ov_orig or dt in ov_partner:
+                cloned = dict(day_map)
+                for st, ov in ((orig, ov_orig), (partner, ov_partner)):
+                    if dt in ov and st in cloned:
+                        old = cloned[st]
+                        cloned[st] = DayAssignment(
+                            shift=ov[dt],
+                            is_ph=old.is_ph,
+                            is_sat_ph_sunday=old.is_sat_ph_sunday,
+                            half_leave="",
+                            busy_note="",
+                            notes=list(old.notes) + ["locked_swap"],
+                        )
+                new_schedule[dt] = cloned
+            else:
+                new_schedule[dt] = day_map
+        cur_roster = RosterData(
+            year=cur_roster.year,
+            source_file=cur_roster.source_file,
+            staff=cur_roster.staff,
+            aliases=cur_roster.aliases,
+            ph_dates=cur_roster.ph_dates,
+            schedule=new_schedule,
+            leave_slots=cur_roster.leave_slots,
+            strike_audit=cur_roster.strike_audit,
+            sat_ph_sundays=cur_roster.sat_ph_sundays,
+        )
+    return cur_roster
+
+
+def _load_effective_roster(args: argparse.Namespace) -> tuple[RosterData, list[dict]]:
+    roster = parse_roster_xlsx(_resolve_xlsx(args))
+    if getattr(args, "no_pending", False):
+        return roster, []
+    cfg = _load_config(Path(args.data_dir))
+    pending = list(cfg.get("pending_swaps", []))
+    if not pending:
+        return roster, []
+    return _apply_pending_swaps(roster, pending), pending
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     src = Path(args.xlsx).expanduser().resolve()
     roster = parse_roster_xlsx(src)
@@ -2477,12 +3445,14 @@ def cmd_import(args: argparse.Namespace) -> int:
     dst = data_dir / f"roster_{roster.year}.xlsx"
     shutil.copy2(src, dst)
     cfg = _load_config(data_dir)
+    prev_pending = len(cfg.get("pending_swaps", []))
     cfg["roster_path"] = str(dst)
     cfg["roster_original_name"] = src.name
     cfg["roster_year"] = roster.year
     cfg["imported_at"] = datetime.now().isoformat(timespec="seconds")
     cfg["staff_count"] = len(roster.staff)
     cfg["ph_count"] = len(roster.ph_dates)
+    cfg["pending_swaps"] = []
     _save_config(data_dir, cfg)
     print(json.dumps({
         "status": "imported",
@@ -2494,6 +3464,7 @@ def cmd_import(args: argparse.Namespace) -> int:
         "ph_count": len(roster.ph_dates),
         "ph_dates": sorted(d.isoformat() for d in roster.ph_dates),
         "total_days_parsed": len(roster.schedule),
+        "cleared_stale_pending_swaps": prev_pending,
     }, indent=2, ensure_ascii=False))
     return 0
 
@@ -2517,6 +3488,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     if exists and cfg.get("imported_at"):
         dt = datetime.fromisoformat(cfg["imported_at"])
         age_days = (datetime.now() - dt).days
+    pending = cfg.get("pending_swaps", [])
+    compact_pending = [
+        {
+            "id": p.get("id"),
+            "label": p.get("label", ""),
+            "orig_staff": p.get("orig_staff"),
+            "partner_staff": p.get("partner_staff"),
+            "dates": [lg.get("date") for lg in p.get("legs", [])],
+            "locked_at": p.get("locked_at"),
+        }
+        for p in pending
+    ]
     print(json.dumps({
         "data_dir": str(data_dir),
         "roster_ready": exists,
@@ -2526,7 +3509,98 @@ def cmd_status(args: argparse.Namespace) -> int:
         "age_days": age_days,
         "default_staff": cfg.get("default_staff"),
         "preferred_language": cfg.get("preferred_language"),
+        "pending_swaps_count": len(compact_pending),
+        "pending_swaps": compact_pending,
+        "saved_filters": {
+            k: cfg[k] for k in ("unavailable", "avoid_months", "avoid_shifts", "prefer", "avoid") if k in cfg
+        },
     }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_lock(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    roster, existing_pending = _load_effective_roster(args)
+    today = _parse_user_date(args.today) if args.today else date.today()
+    legs = [_parse_leg_spec(raw) for raw in args.leg]
+    res = verify_custom_swap(
+        roster=roster,
+        orig_staff=args.orig,
+        partner_staff=args.partner,
+        legs=legs,
+        today=today,
+        unavailable=args.unavailable,
+    )
+    if not res["verified"]:
+        if args.json:
+            print(json.dumps({"locked": False, **res}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Cannot lock swap ({res['orig_staff']} <-> {res['partner_staff']}): verification failed.")
+            for fail in res["failures"]:
+                print(f"  - {fail}")
+        return 1
+
+    cfg = _load_config(data_dir)
+    pending = list(cfg.get("pending_swaps", []))
+    entry_id = f"lock-{len(pending) + 1}"
+    entry = {
+        "id": entry_id,
+        "label": args.label or f"{res['orig_staff']} <-> {res['partner_staff']} ({', '.join(r['date'] for r in res['rows'])})",
+        "orig_staff": res["orig_staff"],
+        "partner_staff": res["partner_staff"],
+        "locked_at": datetime.now().isoformat(timespec="seconds"),
+        "legs": [
+            {
+                "date": r["date"],
+                "orig_after": r["orig_after"],
+                "partner_after": r["partner_after"],
+            }
+            for r in res["rows"]
+        ],
+    }
+    pending.append(entry)
+    cfg["pending_swaps"] = pending
+    _save_config(data_dir, cfg)
+    payload = {
+        "locked": True,
+        "entry": entry,
+        "pending_swaps_count": len(pending),
+        "previously_applied": len(existing_pending),
+        "verified": True,
+        "checks": res["checks"],
+        "form_markdown": res["form_markdown"],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(f"Locked {entry_id}: {entry['label']} (total pending swaps: {len(pending)})")
+        print(res["form_markdown"])
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    cfg = _load_config(data_dir)
+    cleared_pending = len(cfg.get("pending_swaps", []))
+    cleared_keys = [k for k in SESSION_RESET_KEYS if k in cfg and cfg[k]]
+    for k in SESSION_RESET_KEYS:
+        cfg.pop(k, None)
+    _save_config(data_dir, cfg)
+    payload = {
+        "status": "reset",
+        "cleared_pending_swaps": cleared_pending,
+        "cleared_keys": cleared_keys,
+        "roster_preserved": bool(cfg.get("roster_path") and Path(cfg["roster_path"]).exists()),
+        "roster_original_name": cfg.get("roster_original_name"),
+        "roster_year": cfg.get("roster_year"),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"Session reset: cleared {cleared_pending} locked swap(s) and session filters. "
+            f"Active roster preserved: {cfg.get('roster_original_name') or 'none'}."
+        )
     return 0
 
 
@@ -2541,7 +3615,7 @@ def _parse_user_date(s: str) -> date:
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
-    roster = parse_roster_xlsx(_resolve_xlsx(args))
+    roster, applied_pending = _load_effective_roster(args)
     canon = roster.resolve_staff(args.staff)
     if canon is None:
         raise ValueError(f"Unknown staff '{args.staff}'. Known: {', '.join(roster.staff)}")
@@ -2571,6 +3645,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         "is_ph": rec.is_ph,
         "available": rec.is_available_for_work,
         "notes": rec.notes,
+        "pending_swaps_applied": len(applied_pending),
         "leave_slots_on_date": roster.leave_slots.get(dt, []),
         "strikethrough_ignored_on_date": roster.strike_audit.get(dt, []),
         "surrounding_15_days": window,
@@ -2579,7 +3654,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def cmd_find(args: argparse.Namespace) -> int:
-    roster = parse_roster_xlsx(_resolve_xlsx(args))
+    roster, applied_pending = _load_effective_roster(args)
     dt = _parse_user_date(args.date)
     today = _parse_user_date(args.today) if args.today else date.today()
     prefer = [x.strip() for x in args.prefer.split(",") if x.strip()] if args.prefer else []
@@ -2597,7 +3672,16 @@ def cmd_find(args: argparse.Namespace) -> int:
         avoid_shifts=args.avoid_shifts,
         window_days=args.window,
         top_n=args.top,
+        max_level=args.max_level,
     )
+    res["pending_swaps_applied"] = len(applied_pending)
+
+    diff_labels = {
+        0: "Level 0 (Easiest - 0h Giveaway)",
+        1: "Level 1 (Easy - 1 Colleague)",
+        2: "Level 2 (Advanced - Multi-Step / 2-3+ Colleagues)",
+        3: "Level 3 (Hard - Multi-Day Equal-Hour Combo)",
+    }
 
     if args.json:
         serial = dict(res)
@@ -2605,7 +3689,7 @@ def cmd_find(args: argparse.Namespace) -> int:
             {
                 "rank": idx,
                 "level": o.level,
-                "difficulty": {0: "Level 0 (Easiest - 0h Giveaway)", 1: "Level 1 (Easy - 1 Colleague)", 2: "Level 2 (Harder - 2 Steps / 2 Colleagues)"}[o.level],
+                "difficulty": diff_labels[o.level],
                 "category": o.category,
                 "score": o.score,
                 "partners": o.partners,
@@ -2654,28 +3738,36 @@ def cmd_find(args: argparse.Namespace) -> int:
         f"Staff: {res['staff']} | Date: {res['target_date']} ({res['weekday']}) | "
         f"Current Shift: {res['current_shift']} ({res['hours']:g}h) | PH: {res['is_ph']} | Sat-PH Sunday: {res['is_sat_ph_sunday']}"
     )
+    if applied_pending:
+        print(f"Pending locked swaps applied: {len(applied_pending)}")
     if res["leave_slots_on_date"]:
         print(f"Leave slots already booked on {res['target_date']}: {', '.join(res['leave_slots_on_date'])}")
     if res["notice"]:
         print(f"\nNote: {res['notice']}")
         return 0
     if not res["options"]:
-        print("\nNo valid swaps found within the current window. Try increasing --window (e.g. --window 120).")
+        print("\nNo valid swaps found within the current window. Try increasing --window (e.g. --window 150) or --max-level 3.")
+        if res.get("fallbacks"):
+            print("\nUnverified fallbacks (pending next roster):")
+            for fb in res["fallbacks"]:
+                print(f"  - {fb['partner']} ({', '.join(fb['dates'])}): {fb['reason']}")
         return 0
 
     for idx, opt in enumerate(res["options"], start=1):
-        diff_lbl = {0: "Easiest (0h Giveaway)", 1: "Easy (1 Colleague)", 2: "Harder (2 Steps / 2 Colleagues)"}[opt.level]
+        diff_lbl = diff_labels[opt.level]
         v_tag = "VERIFIED" if opt.verified else "UNVERIFIED"
         print(f"\n=== Option #{idx} [{diff_lbl} | Score {opt.score} | {v_tag}] ===")
         print(opt.summary)
         for nt in opt.consecutive_notes:
             print(f"  [Rest/Streak Check] {nt}")
         for sr in opt.sr_reminders:
-            print(f"  [SR Reminder] {sr}")
+            print(f"  [SR Confirmed] {sr}")
         for f_idx, form in enumerate(opt.forms, start=1):
             if len(opt.forms) > 1:
                 print(f"\n--- Form {f_idx} of {len(opt.forms)} ---")
             print(format_swap_form_md(form, opt.consecutive_ok))
+    if res.get("has_more_advanced"):
+        print("\nTip: More advanced multi-step options may exist — rerun with --max-level 3 to view them.")
     return 0
 
 
@@ -2687,7 +3779,7 @@ def _parse_leg_spec(spec: str) -> tuple[date, str, str]:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    roster = parse_roster_xlsx(_resolve_xlsx(args))
+    roster, applied_pending = _load_effective_roster(args)
     today = _parse_user_date(args.today) if args.today else date.today()
     legs = [_parse_leg_spec(raw) for raw in args.leg]
     res = verify_custom_swap(
@@ -2698,6 +3790,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         today=today,
         unavailable=args.unavailable,
     )
+    res["pending_swaps_applied"] = len(applied_pending)
     if args.json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if res["verified"] else 1
@@ -2734,13 +3827,30 @@ def build_parser() -> argparse.ArgumentParser:
     sp_imp.add_argument("xlsx", help="Path to your latest Leave & Relief Shift Calendar .xlsx")
     sp_imp.set_defaults(func=cmd_import)
 
-    sp_st = sub.add_parser("status", help="Show active roster freshness and saved settings")
+    sp_st = sub.add_parser("status", help="Show active roster freshness, pending swaps, and saved settings")
     sp_st.set_defaults(func=cmd_status)
+
+    sp_lock = sub.add_parser("lock", help="Verify and lock a confirmed swap into the session overlay")
+    sp_lock.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
+    sp_lock.add_argument("--orig", required=True, help="Original staff name or alias")
+    sp_lock.add_argument("--partner", required=True, help="Partner staff name or alias")
+    sp_lock.add_argument("--leg", required=True, action="append", help="Repeatable swap leg: DATE:ORIG_AFTER:PARTNER_AFTER")
+    sp_lock.add_argument("--label", help="Optional short label for this locked swap")
+    sp_lock.add_argument("--today", help="Reference 'today' date (YYYY-MM-DD)")
+    sp_lock.add_argument("--unavailable", help="Comma-separated unavailable dates or ranges for original staff")
+    sp_lock.add_argument("--no-pending", action="store_true", help="Ignore previously locked swaps while verifying")
+    sp_lock.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_lock.set_defaults(func=cmd_lock)
+
+    sp_rst = sub.add_parser("reset", help="Clear locked pending swaps and session filters while keeping active roster")
+    sp_rst.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_rst.set_defaults(func=cmd_reset)
 
     sp_ins = sub.add_parser("inspect", help="Inspect a staff member's schedule around a date")
     sp_ins.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
     sp_ins.add_argument("--staff", required=True, help="Staff name or alias")
     sp_ins.add_argument("--date", required=True, help="Target date (YYYY-MM-DD or DD/MM/YYYY)")
+    sp_ins.add_argument("--no-pending", action="store_true", help="Inspect raw roster without pending swap overlay")
     sp_ins.set_defaults(func=cmd_inspect)
 
     sp_find = sub.add_parser("find", help="Find ranked valid duty swap options and Shift Duty Swapping forms")
@@ -2754,7 +3864,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_find.add_argument("--avoid-months", help="Comma-separated months to skip for payback shifts (e.g. 2,3 or 2027-02,Mar)")
     sp_find.add_argument("--avoid-shifts", help="Comma-separated shift codes you prefer not to take in return (e.g. Night,1-9,9-6)")
     sp_find.add_argument("--window", type=int, help="Search window in days (default: 35 weekday, 90 weekend/night)")
-    sp_find.add_argument("--top", type=int, default=8, help="Max options to return")
+    sp_find.add_argument("--top", type=int, default=5, help="Max options to return (default: 5)")
+    sp_find.add_argument("--max-level", type=int, choices=[0, 1, 2, 3], help="Max difficulty tier (0..3; omit for auto-expansion)")
+    sp_find.add_argument("--no-pending", action="store_true", help="Ignore locked pending swaps in this search")
     sp_find.add_argument("--json", action="store_true", help="Output structured JSON")
     sp_find.set_defaults(func=cmd_find)
 
@@ -2765,6 +3877,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ver.add_argument("--leg", required=True, action="append", help="Repeatable swap leg: DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5)")
     sp_ver.add_argument("--today", help="Reference 'today' date to forbid past swaps (YYYY-MM-DD)")
     sp_ver.add_argument("--unavailable", help="Comma-separated planned AL/unavailable dates or ranges for original staff")
+    sp_ver.add_argument("--no-pending", action="store_true", help="Verify against raw roster without pending swap overlay")
     sp_ver.add_argument("--json", action="store_true", help="Output structured JSON")
     sp_ver.set_defaults(func=cmd_verify)
 
