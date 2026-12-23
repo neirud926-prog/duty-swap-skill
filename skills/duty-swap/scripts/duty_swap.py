@@ -48,10 +48,14 @@ SCORE_STREAK_EXCEPTION_PENALTY = 5.0
 SCORE_NON_ADJACENT_BONUS = 8.0
 SCORE_KEEP_WEEKEND_BONUS = 8.0
 SCORE_DIRECT_NON_FAVOR_BONUS = 10.0
-SCORE_FAVOR_PENALTY = 4.0
+SCORE_FAVOR_PENALTY = 45.0
 SCORE_EXCEPTION_NOTE_PENALTY = 3.0
 SCORE_NIGHT_FOR_NIGHT_BONUS = 25.0
 SCORE_NON_NIGHT_COMBO_PENALTY = 18.0
+SHIFT_DUTY_BONUS_THRESHOLD = 25.0
+SCORE_BONUS_DROP_PENALTY = 30.0
+SCORE_COWORKER_PREFER_BONUS = 20.0
+MAX_LEVEL3_9636_OPTIONS = 6
 
 WEEKDAY_NIGHT_STARTS = {calendar.MONDAY, calendar.TUESDAY, calendar.WEDNESDAY, calendar.THURSDAY}
 CROSS_WEEKEND_NIGHT_STARTS = {calendar.FRIDAY, calendar.SUNDAY}
@@ -78,6 +82,7 @@ SHIFT_HOURS: dict[str, float] = {
     "10-6": 8.0,
     "1-9": 8.0,
     "9-6": 9.0,
+    "9-6:36pm": 9.6,
     "9-1": 4.0,
     "9-9": 12.0,
     "Night": 3.0,
@@ -91,9 +96,9 @@ SHIFT_HOURS: dict[str, float] = {
     "BUSY": 0.0,
 }
 
-WORKING_SHIFTS = {"9-5", "10-6", "1-9", "9-6", "9-1", "9-9", "Night", "Sleeping"}
+WORKING_SHIFTS = {"9-5", "10-6", "1-9", "9-6", "9-6:36pm", "9-1", "9-9", "Night", "Sleeping"}
 LEAVE_OR_OFF = {"Off", "AL", "ALA", "AH", "SR", "SL", "BUSY"}
-WEEKDAY_SPECIALS = {"9-6", "1-9", "10-6"}
+WEEKDAY_SPECIALS = {"9-6", "9-6:36pm", "1-9", "10-6"}
 WEEKEND_SHIFTS = {"9-5", "1-9", "9-1"}
 
 TRUE_REST_SHIFTS = {"Off", "SR"}
@@ -173,6 +178,12 @@ class RosterData:
     leave_slots: dict[date, list[str]]
     strike_audit: dict[date, list[str]]
     sat_ph_sundays: set[date] = field(default_factory=set)
+    profile: str = "profile_a"
+    auxiliary_staff: set[str] = field(default_factory=set)
+
+    @property
+    def swap_eligible_staff(self) -> list[str]:
+        return [s for s in self.staff if s not in self.auxiliary_staff]
 
     def resolve_staff(self, name: str) -> str | None:
         key = re.sub(r"\s+", " ", name.strip()).lower()
@@ -229,6 +240,8 @@ class SwapOption:
     consecutive_ok: bool
     consecutive_notes: list[str] = field(default_factory=list)
     sr_reminders: list[str] = field(default_factory=list)
+    shift_hour_warnings: list[str] = field(default_factory=list)
+    coworker_notes: list[str] = field(default_factory=list)
     is_favor: bool = False
     verified: bool = False
     verification_checks: list[str] = field(default_factory=list)
@@ -238,6 +251,20 @@ def shift_hours(shift: str, is_ph: bool, is_sat_ph_sunday: bool = False) -> floa
     if is_ph or is_sat_ph_sunday:
         return 0.0
     return SHIFT_HOURS.get(shift, 0.0)
+
+
+def shift_duty_hours(shift: str, dt: date, is_ph: bool) -> float:
+    if shift not in WORKING_SHIFTS:
+        return 0.0
+    if dt.weekday() == calendar.SUNDAY or is_ph:
+        return SHIFT_HOURS.get(shift, 0.0)
+    if shift in {"1-9", "9-9"}:
+        return 1.0
+    if shift == "Night":
+        return 3.0
+    if shift == "Sleeping":
+        return 8.0
+    return 0.0
 
 
 def _col_to_idx(col: str) -> int:
@@ -481,7 +508,7 @@ def _detect_week_rows(grid: dict[tuple[int, str], str], days_in_month: int) -> l
         if week_rows and r - week_rows[-1] < 14:
             continue
         has_header_below = any(
-            grid.get((rr, col)) in {"Sleeping", "9-6", "9-5", "1-9", "Night", "9-1"}
+            grid.get((rr, col)) in {"Sleeping", "9-6", "9-6:36pm", "9-6:36", "9-5", "1-9", "Night", "9-1"}
             for rr in range(r + 1, min(r + 12, max_row + 1))
             for _, _, cols in DAY_BLOCKS
             for col in cols
@@ -537,6 +564,40 @@ def _apply_shift(assign: DayAssignment, shift_code: str, note: str = "") -> None
     assign.shift = shift_code
 
 
+_AUX_RESERVED_WORDS = {
+    "sleeping", "night", "day", "off", "name", "sunday", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "saturday", "al", "ala", "ah", "sr", "sl",
+    "senior", "queuing", "priority", "meeting", "training", "whole", "half",
+    "actual", "reserve", "total", "am", "pm",
+}
+
+
+def _discover_auxiliary_staff(
+    month_grids: list[tuple[int, int, str, SheetGrid]],
+    base_staff: list[str],
+    base_aliases: dict[str, str],
+) -> list[str]:
+    counts: dict[str, int] = defaultdict(int)
+    base_low = {s.lower() for s in base_staff}
+    all_day_cols = {c for _, _, cols in DAY_BLOCKS for c in cols}
+    for _, _, _, sg in month_grids:
+        for (r, c), txt in sg.grid.items():
+            if r < 5 or c not in all_day_cols:
+                continue
+            cleaned = re.sub(r"\([^)]*\)", " ", txt)
+            for chunk in re.split(r"\s{2,}|[,;/]", cleaned):
+                tok = chunk.strip()
+                if not tok or not re.match(r"^[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})?$", tok):
+                    continue
+                low = tok.lower()
+                if low in base_low or low in base_aliases or any(w in _AUX_RESERVED_WORDS for w in low.split()):
+                    continue
+                if any(_is_damerau_levenshtein_1(low, b) for b in base_low):
+                    continue
+                counts[tok] += 1
+    return sorted(name for name, cnt in counts.items() if cnt >= 3)
+
+
 def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
     path = Path(xlsx_path)
     if not path.exists():
@@ -545,13 +606,13 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
     with zipfile.ZipFile(path) as zf:
         shared_strings, struck_xfs, sheets = _load_ooxml_tables(zf)
 
-        staff: list[str] = []
+        base_staff: list[str] = []
         if "Balance" in sheets:
             bal_grid, _ = _read_sheet_grid(zf, sheets["Balance"], shared_strings, struck_xfs)
             for r in range(2, 100):
                 name = bal_grid.get((r, "A"), "").strip()
                 if name and not name.lower().startswith("total"):
-                    staff.append(name)
+                    base_staff.append(name)
 
         month_sheets: list[tuple[int, int, str]] = []
         for sname in sheets:
@@ -563,22 +624,38 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
         month_sheets.sort()
         year = month_sheets[0][0]
 
-        if not staff:
-            g0 = _read_sheet_grid(zf, sheets[month_sheets[0][2]], shared_strings, struck_xfs).grid
+        month_grids: list[tuple[int, int, str, SheetGrid]] = [
+            (yr, mo, sname, _read_sheet_grid(zf, sheets[sname], shared_strings, struck_xfs))
+            for yr, mo, sname in month_sheets
+        ]
+
+        if not base_staff:
+            g0 = month_grids[0][3].grid
             for r in SUMMARY_STAFF_ROWS:
                 n = g0.get((r, SUMMARY_STAFF_COL), "").strip()
                 if n:
-                    staff.append(n)
-        staff = sorted(dict.fromkeys(staff))
+                    base_staff.append(n)
+        base_staff = sorted(dict.fromkeys(base_staff))
+        base_aliases = _build_aliases(base_staff)
+
+        has_9636 = any(
+            val in {"9-6:36pm", "9-6:36"}
+            for _, _, _, sg in month_grids
+            for val in sg.grid.values()
+        )
+        profile = "profile_b" if has_9636 else "profile_a"
+        aux_list = _discover_auxiliary_staff(month_grids, base_staff, base_aliases) if profile == "profile_b" else []
+        auxiliary_staff = set(aux_list)
+        staff = sorted(dict.fromkeys(base_staff + aux_list))
         aliases = _build_aliases(staff)
+        multi_staff = profile == "profile_b"
 
         ph_dates: set[date] = set()
         schedule: dict[date, dict[str, DayAssignment]] = {}
         leave_slots: dict[date, list[str]] = defaultdict(list)
         strike_audit: dict[date, list[str]] = defaultdict(list)
 
-        for yr, mo, sname in month_sheets:
-            sheet_data = _read_sheet_grid(zf, sheets[sname], shared_strings, struck_xfs)
+        for yr, mo, _, sheet_data in month_grids:
             grid, struck = sheet_data.grid, sheet_data.struck
             days_in_month = calendar.monthrange(yr, mo)[1]
             week_rows = _detect_week_rows(grid, days_in_month)
@@ -595,6 +672,28 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
                         if dn not in {"Sun", "Sat"}
                         for bc in bcols
                         if grid.get((rr, bc), "") == "QUEUING PRIORITY"
+                    ),
+                    None,
+                )
+                week_senior_row = next(
+                    (
+                        rr
+                        for rr in range(r_start + 1, r_end)
+                        for dn, _, bcols in DAY_BLOCKS
+                        if dn not in {"Sun", "Sat"}
+                        for bc in bcols
+                        if grid.get((rr, bc), "").upper().startswith("SENIOR")
+                    ),
+                    None,
+                )
+                week_meeting_row = next(
+                    (
+                        rr
+                        for rr in range(r_start + 1, r_end)
+                        for dn, _, bcols in DAY_BLOCKS
+                        if dn not in {"Sun", "Sat"}
+                        for bc in bcols
+                        if "MEETING" in grid.get((rr, bc), "") and "TRAINING" in grid.get((rr, bc), "")
                     ),
                     None,
                 )
@@ -619,9 +718,13 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
                     day_map = {s: DayAssignment(shift=default_shift, is_ph=is_ph) for s in staff}
 
                     if is_sun or is_ph:
-                        _parse_vertical_day(grid, r_start, r_end, dcol, cols, day_map, staff, aliases, is_ph)
+                        _parse_vertical_day(
+                            grid, r_start, r_end, dcol, cols, day_map, staff, aliases, is_ph, multi_staff=multi_staff
+                        )
                     elif is_sat:
-                        _parse_saturday(grid, r_start, r_end, dcol, cols, day_map, leave_slots[dt], staff, aliases)
+                        _parse_saturday(
+                            grid, r_start, r_end, dcol, cols, day_map, leave_slots[dt], staff, aliases, multi_staff=multi_staff
+                        )
                     else:
                         _parse_weekday(
                             grid,
@@ -634,6 +737,9 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
                             staff,
                             aliases,
                             week_queue_row=week_queue_row,
+                            week_senior_row=week_senior_row,
+                            week_meeting_row=week_meeting_row,
+                            multi_staff=multi_staff,
                         )
 
                     schedule[dt] = day_map
@@ -655,6 +761,8 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
             leave_slots=dict(leave_slots),
             strike_audit=dict(strike_audit),
             sat_ph_sundays=sat_ph_sundays,
+            profile=profile,
+            auxiliary_staff=auxiliary_staff,
         )
 
 
@@ -679,6 +787,7 @@ def _parse_vertical_day(
     staff: list[str],
     aliases: dict[str, str],
     is_ph: bool,
+    multi_staff: bool = False,
 ) -> None:
     label_rows: list[tuple[int, str]] = []
     for r in range(r_start + 1, r_end):
@@ -700,6 +809,9 @@ def _parse_vertical_day(
                 day_map[person].shift = "SL"
                 if annot:
                     day_map[person].notes.append(annot)
+        elif multi_staff:
+            for person, annot in mentions:
+                _apply_shift(day_map[person], label, annot)
         else:
             picked = _pick_last_active(mentions, set())
             if picked:
@@ -734,7 +846,7 @@ def _parse_leave_entry(
         assign.shift = "AH"
         assign.notes.append(annot)
         return
-    if "sr" in low:
+    if "sr" in low and "sr on" not in low:
         assign.shift = "SR"
         assign.notes.append(annot)
         return
@@ -742,6 +854,14 @@ def _parse_leave_entry(
         assign.shift = "AL"
     if annot:
         assign.notes.append(annot)
+
+
+def _normalize_header_shift(lbl: str) -> str | None:
+    if lbl in {"Sleeping", "9-6", "9-6:36pm", "1-9", "Night", "9-5"}:
+        return lbl
+    if lbl == "9-6:36":
+        return "9-6:36pm"
+    return None
 
 
 def _parse_weekday(
@@ -755,6 +875,9 @@ def _parse_weekday(
     staff: list[str],
     aliases: dict[str, str],
     week_queue_row: int | None = None,
+    week_senior_row: int | None = None,
+    week_meeting_row: int | None = None,
+    multi_staff: bool = False,
 ) -> None:
     shift_hdr_row = None
     col_shift_map: dict[str, str] = {}
@@ -762,22 +885,25 @@ def _parse_weekday(
         if grid.get((r, dcol)) == "Sleeping":
             shift_hdr_row = r
             for cc in cols:
-                lbl = grid.get((r, cc), "")
-                if lbl in {"Sleeping", "9-6", "1-9", "Night", "9-5"}:
-                    col_shift_map[cc] = lbl
+                norm = _normalize_header_shift(grid.get((r, cc), ""))
+                if norm:
+                    col_shift_map[cc] = norm
             break
 
     queue_row = week_queue_row
+    senior_row = week_senior_row
     pmh_row = None
     ten_six_col = None
     ten_six_row = None
-    meeting_row = None
+    meeting_row = week_meeting_row
 
     for r in range(r_start + 1, r_end):
         for cc in cols:
             v = grid.get((r, cc), "")
             if v == "QUEUING PRIORITY" and queue_row is None:
                 queue_row = r
+            elif v.upper().startswith("SENIOR") and senior_row is None:
+                senior_row = r
             elif v == "PMH" and pmh_row is None:
                 pmh_row = r
             elif v == "10-6" and ten_six_row is None:
@@ -786,12 +912,12 @@ def _parse_weekday(
             elif "MEETING" in v and "TRAINING" in v and meeting_row is None:
                 meeting_row = r
 
-    leave_end = min(x for x in [queue_row, shift_hdr_row, r_end] if x is not None)
+    leave_end = min(x for x in [senior_row, queue_row, shift_hdr_row, r_end] if x is not None)
     wkday_leaves: list[tuple[str, str]] = []
     full_day_leave_staff: set[str] = set()
     for r in range(r_start + 1, leave_end):
         txt = grid.get((r, dcol), "")
-        if not txt or txt in {"QUEUING PRIORITY", "Name"}:
+        if not txt or txt in {"QUEUING PRIORITY", "Name"} or txt.upper().startswith("SENIOR"):
             continue
         for person, annot in _extract_staff_mentions(txt, staff, aliases):
             day_leaves.append(f"{person}{annot}")
@@ -822,9 +948,14 @@ def _parse_weekday(
                 txt = grid.get((pmh_row, cc), "")
                 if txt and txt not in {"PMH", "10-6"}:
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
-            picked = _pick_last_active(mentions, full_day_leave_staff)
-            if picked:
-                _apply_shift(day_map[picked[0]], sh_code, picked[1])
+            if multi_staff:
+                for person, annot in mentions:
+                    if person not in full_day_leave_staff:
+                        _apply_shift(day_map[person], sh_code, annot)
+            else:
+                picked = _pick_last_active(mentions, full_day_leave_staff)
+                if picked:
+                    _apply_shift(day_map[picked[0]], sh_code, picked[1])
 
     if ten_six_row is not None and ten_six_col is not None:
         end_106 = meeting_row if (meeting_row is not None and meeting_row > ten_six_row) else r_end
@@ -867,6 +998,7 @@ def _parse_saturday(
     day_leaves: list[str],
     staff: list[str],
     aliases: dict[str, str],
+    multi_staff: bool = False,
 ) -> None:
     shift_hdr_row = None
     col_shift_map: dict[str, str] = {}
@@ -914,14 +1046,18 @@ def _parse_saturday(
                 txt = grid.get((r, cc), "")
                 if txt:
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
-            # Overflow names for 1-9 (col AF) can spill onto row_91 itself (e.g. AF32).
             if row_91 is not None and cc != dcol:
                 txt = grid.get((row_91, cc), "")
                 if txt:
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
-            picked = _pick_last_active(mentions, sat_full_leave_staff)
-            if picked:
-                _apply_shift(day_map[picked[0]], sh_code, picked[1])
+            if multi_staff:
+                for person, annot in mentions:
+                    if person not in sat_full_leave_staff:
+                        _apply_shift(day_map[person], sh_code, annot)
+            else:
+                picked = _pick_last_active(mentions, sat_full_leave_staff)
+                if picked:
+                    _apply_shift(day_map[picked[0]], sh_code, picked[1])
 
     if row_91 is not None:
         end_91 = row_dayoff if row_dayoff is not None else (row_sl or r_end)
@@ -941,7 +1077,8 @@ def _parse_saturday(
                 if not txt or txt == "Day Off":
                     continue
                 for person, annot in _extract_staff_mentions(txt, staff, aliases):
-                    if "sr" in annot.lower():
+                    low_a = annot.lower()
+                    if "sr" in low_a and "sr on" not in low_a:
                         day_map[person].shift = "SR"
                         day_map[person].notes.append(annot)
                     elif day_map[person].shift == "Off":
@@ -1438,6 +1575,10 @@ def _build_form(
                 partner_hours=hb_before,
             )
         )
+    a_tot_before = round(a_tot_before, 2)
+    a_tot_after = round(a_tot_after, 2)
+    b_tot_before = round(b_tot_before, 2)
+    b_tot_after = round(b_tot_after, 2)
     balanced = (
         abs((a_tot_after - a_tot_before)) < 1e-6
         and abs((b_tot_after - b_tot_before)) < 1e-6
@@ -1474,7 +1615,7 @@ def _score_option(
         if all(d.month == target_date.month and d.year == target_date.year for d in payback_dates):
             score += SCORE_SAME_MONTH_BONUS
         score += SCORE_RECENCY_MAX_BONUS * max(0.0, 1.0 - furthest / 90.0)
-    else:
+    elif not is_favor:
         score += SCORE_NO_PAYBACK_BONUS
 
     for p, ov in partner_overrides.items():
@@ -1703,6 +1844,8 @@ def _clone_roster_with_unavailable(
         leave_slots=roster.leave_slots,
         strike_audit=roster.strike_audit,
         sat_ph_sundays=roster.sat_ph_sundays,
+        profile=roster.profile,
+        auxiliary_staff=roster.auxiliary_staff,
     )
 
 
@@ -1739,7 +1882,468 @@ def _clone_roster_with_released_sr(
         leave_slots=roster.leave_slots,
         strike_audit=roster.strike_audit,
         sat_ph_sundays=roster.sat_ph_sundays,
+        profile=roster.profile,
+        auxiliary_staff=roster.auxiliary_staff,
     )
+
+
+def compute_monthly_shift_duty_hours(
+    roster: RosterData,
+    staff_name: str,
+    overrides: dict[date, str] | None = None,
+) -> dict[str, float]:
+    canon = roster.resolve_staff(staff_name)
+    if canon is None:
+        raise ValueError(f"Unknown staff '{staff_name}'. Known staff: {', '.join(roster.staff)}")
+    ov = overrides or {}
+    cutoff = _published_roster_cutoff(roster)
+    totals: dict[str, float] = defaultdict(float)
+    for dt, day_map in roster.schedule.items():
+        if cutoff is not None and dt > cutoff:
+            continue
+        rec = day_map.get(canon)
+        if rec is None:
+            continue
+        sh = ov.get(dt, rec.shift)
+        ym = f"{dt.year:04d}-{dt.month:02d}"
+        totals[ym] += shift_duty_hours(sh, dt, dt in roster.ph_dates)
+    return {k: round(v, 2) for k, v in sorted(totals.items())}
+
+
+def evaluate_shift_duty_bonus_impact(
+    roster: RosterData,
+    option: SwapOption,
+) -> tuple[list[str], float]:
+    if roster.profile != "profile_a":
+        return [], 0.0
+    overrides_by_staff: dict[str, dict[date, str]] = defaultdict(dict)
+    touched_months: dict[str, set[str]] = defaultdict(set)
+    for form in option.forms:
+        for row in form.rows:
+            ym = f"{row.dt.year:04d}-{row.dt.month:02d}"
+            overrides_by_staff[row.orig_staff][row.dt] = row.orig_after
+            overrides_by_staff[row.partner_staff][row.dt] = row.partner_after
+            touched_months[row.orig_staff].add(ym)
+            touched_months[row.partner_staff].add(ym)
+
+    warnings: list[str] = []
+    penalty = 0.0
+    for st, ov in overrides_by_staff.items():
+        before_map = compute_monthly_shift_duty_hours(roster, st)
+        after_map = compute_monthly_shift_duty_hours(roster, st, ov)
+        for ym in sorted(touched_months[st]):
+            b_h = before_map.get(ym, 0.0)
+            a_h = after_map.get(ym, 0.0)
+            if b_h >= SHIFT_DUTY_BONUS_THRESHOLD and a_h < SHIFT_DUTY_BONUS_THRESHOLD:
+                warnings.append(
+                    f"{st} {ym} shift duty hours drop {b_h:g}h -> {a_h:g}h (<{SHIFT_DUTY_BONUS_THRESHOLD:g}h bonus threshold)"
+                )
+                penalty += SCORE_BONUS_DROP_PENALTY
+    return warnings, penalty
+
+
+def _shifts_overlap_for_coworker(sh_a: str, sh_b: str) -> bool:
+    if sh_a not in WORKING_SHIFTS or sh_b not in WORKING_SHIFTS:
+        return False
+    if sh_a == sh_b:
+        return True
+    if sh_a == "9-9" and sh_b in {"9-1", "1-9", "9-5"}:
+        return True
+    if sh_b == "9-9" and sh_a in {"9-1", "1-9", "9-5"}:
+        return True
+    return False
+
+
+def find_coworkers(
+    roster: RosterData,
+    target_date: date,
+    shift_filter: str | None = None,
+    partner_roster: RosterData | None = None,
+) -> dict:
+    if target_date not in roster.schedule:
+        raise ValueError(f"Date {target_date.isoformat()} is not in this roster workbook ({roster.year}).")
+    norm_filter = None
+    if shift_filter:
+        low = shift_filter.strip().lower()
+        for s in WORKING_SHIFTS:
+            if s.lower() == low:
+                norm_filter = s
+                break
+        if norm_filter is None:
+            raise ValueError(f"Unknown shift '{shift_filter}'. Valid: {', '.join(sorted(WORKING_SHIFTS))}")
+
+    by_shift: dict[str, list[dict]] = defaultdict(list)
+    for source_label, r_obj in (("primary", roster), ("partner", partner_roster)):
+        if r_obj is None or target_date not in r_obj.schedule:
+            continue
+        for st, rec in sorted(r_obj.schedule[target_date].items()):
+            if rec.shift not in WORKING_SHIFTS:
+                continue
+            if norm_filter and not _shifts_overlap_for_coworker(rec.shift, norm_filter):
+                continue
+            by_shift[rec.shift].append({
+                "staff": st,
+                "roster": source_label,
+                "auxiliary": st in r_obj.auxiliary_staff,
+            })
+    return {
+        "date": target_date.isoformat(),
+        "dow": target_date.strftime("%a"),
+        "is_ph": target_date in roster.ph_dates,
+        "shift_filter": norm_filter,
+        "partner_roster_loaded": partner_roster is not None,
+        "shifts": {k: by_shift[k] for k in sorted(by_shift)},
+    }
+
+
+def _evaluate_coworker_filters(
+    roster: RosterData,
+    canon: str,
+    option: SwapOption,
+    avoid_coworkers: list[str],
+    prefer_coworkers: list[str],
+    partner_roster: RosterData | None = None,
+    keep_dates: set[date] | None = None,
+) -> tuple[bool, float, list[str]]:
+    if not avoid_coworkers and not prefer_coworkers:
+        return True, 0.0, []
+
+    def _resolve_targets(raw_names: list[str]) -> set[tuple[str, str]]:
+        resolved: set[tuple[str, str]] = set()
+        for raw in raw_names:
+            for src_lbl, r_obj in (("primary", roster), ("partner", partner_roster)):
+                if r_obj is None:
+                    continue
+                hit = r_obj.resolve_staff(raw)
+                if hit:
+                    resolved.add((src_lbl, hit))
+        return resolved
+
+    avoid_targets = _resolve_targets(avoid_coworkers)
+    prefer_targets = _resolve_targets(prefer_coworkers)
+    k_dates = keep_dates or set()
+
+    final_ov: dict[str, dict[date, str]] = defaultdict(dict)
+    for form in option.forms:
+        for row in form.rows:
+            final_ov[row.orig_staff][row.dt] = row.orig_after
+            final_ov[row.partner_staff][row.dt] = row.partner_after
+
+    canon_acquired = [
+        (dt, sh)
+        for dt, sh in final_ov.get(canon, {}).items()
+        if sh in WORKING_SHIFTS
+        and roster.schedule[dt][canon].shift != sh
+        and not (dt in k_dates and sh == "9-5" and dt.weekday() < 5 and dt not in roster.ph_dates)
+    ]
+
+    bonus = 0.0
+    notes: list[str] = []
+    for dt, my_sh in canon_acquired:
+        for src_lbl, r_obj in (("primary", roster), ("partner", partner_roster)):
+            if r_obj is None or dt not in r_obj.schedule:
+                continue
+            for st, rec in r_obj.schedule[dt].items():
+                if src_lbl == "primary" and st == canon:
+                    continue
+                eff_sh = final_ov[st].get(dt, rec.shift) if src_lbl == "primary" else rec.shift
+                if not _shifts_overlap_for_coworker(my_sh, eff_sh):
+                    continue
+                if (src_lbl, st) in avoid_targets:
+                    return False, 0.0, []
+                if (src_lbl, st) in prefer_targets:
+                    bonus += SCORE_COWORKER_PREFER_BONUS
+                    notes.append(f"Paired with {st} on {dt.isoformat()} ({eff_sh})")
+    return True, bonus, notes
+
+
+def plan_al_period(
+    roster: RosterData,
+    staff_name: str,
+    start_date: date,
+    end_date: date,
+) -> dict:
+    canon = roster.resolve_staff(staff_name)
+    if canon is None:
+        raise ValueError(f"Unknown staff '{staff_name}'. Known staff: {', '.join(roster.staff)}")
+    if end_date < start_date:
+        raise ValueError("end_date must be on or after start_date.")
+    days: list[date] = []
+    cur = start_date
+    while cur <= end_date:
+        if cur not in roster.schedule:
+            raise ValueError(f"Date {cur.isoformat()} is not in this roster workbook ({roster.year}).")
+        days.append(cur)
+        cur += timedelta(days=1)
+
+    total_days = len(days)
+    periods: list[dict] = []
+    idx = 0
+    period_num = 1
+    while idx < total_days:
+        chunk = days[idx : idx + 7]
+        day_start_num = idx + 1
+        day_end_num = idx + len(chunk)
+        full_block = len(chunk) == 7
+        sat_days = [d for d in chunk if d.weekday() == calendar.SATURDAY]
+        sat_d = sat_days[0] if sat_days else None
+        p_info: dict = {
+            "period": period_num,
+            "day_range": f"Day {day_start_num}–Day {day_end_num}",
+            "start_date": chunk[0].isoformat(),
+            "end_date": chunk[-1].isoformat(),
+            "length_days": len(chunk),
+            "ala_eligible": full_block and sat_d is not None,
+            "saturday_date": sat_d.isoformat() if sat_d else None,
+            "status": "",
+            "advice": "",
+        }
+        if sat_d is None:
+            p_info["status"] = "no_saturday_in_period"
+            p_info["advice"] = "No Saturday falls in this segment."
+        elif not full_block:
+            needed_end = start_date + timedelta(days=period_num * 7 - 1)
+            p_info["status"] = "incomplete_period_no_ala"
+            p_info["advice"] = (
+                f"{sat_d.isoformat()} (Sat, Day {day_start_num + (sat_d - chunk[0]).days}) falls inside an incomplete 7-day period; "
+                f"ALA is NOT available unless leave extends to {needed_end.isoformat()} (Day {period_num * 7})."
+            )
+        else:
+            sat_rec = roster.schedule[sat_d][canon]
+            if sat_d in roster.ph_dates:
+                p_info["status"] = "sat_ph_plus_ala_saves_1_day"
+                p_info["advice"] = (
+                    f"{sat_d.isoformat()} is a Saturday PH: 4h Sat PH credit + 4h ALA = 8h, saving 1 full weekday of AL "
+                    f"within {chunk[0].isoformat()}..{chunk[-1].isoformat()}."
+                )
+            elif sat_rec.shift == "9-1":
+                p_info["status"] = "ala_covers_9_1"
+                p_info["advice"] = f"ALA (4h) directly covers your {sat_d.isoformat()} 9-1 shift."
+            elif sat_rec.shift == "Off":
+                p_info["status"] = "sat_off_can_acquire_9_1"
+                p_info["advice"] = (
+                    f"{sat_d.isoformat()} is already Day Off, so ALA (4h) is unused unless you proactively swap into a "
+                    f"9-1 shift on {sat_d.isoformat()} (--mode acquire-9-1) to convert it into ALA (+4h gain)."
+                )
+            elif sat_rec.shift not in WORKING_SHIFTS:
+                p_info["status"] = "sat_already_leave_or_sr"
+                p_info["advice"] = f"{sat_d.isoformat()} (Sat) is already marked '{sat_rec.shift}'; no duty swap needed."
+            else:
+                p_info["status"] = "sat_needs_swap_before_ala"
+                p_info["advice"] = (
+                    f"You are rostered {sat_rec.shift} on {sat_d.isoformat()} (Sat); swap it to 9-1/Off first."
+                )
+        periods.append(p_info)
+        idx += 7
+        period_num += 1
+
+    ala_covered_sats = {
+        date.fromisoformat(p["saturday_date"])
+        for p in periods
+        if p["status"] == "ala_covers_9_1" and p["saturday_date"]
+    }
+
+    swaps_needed: list[dict] = []
+    for d in days:
+        if d in ala_covered_sats:
+            continue
+        rec = roster.schedule[d][canon]
+        is_wknd = d.weekday() >= 5
+        is_ph = d in roster.ph_dates
+        needs_swap = False
+        if is_wknd or is_ph:
+            if rec.shift in WORKING_SHIFTS:
+                needs_swap = True
+        else:
+            if rec.shift in WORKING_SHIFTS and rec.shift != "9-5":
+                needs_swap = True
+        if needs_swap:
+            swaps_needed.append({
+                "date": d.isoformat(),
+                "dow": d.strftime("%a"),
+                "shift": rec.shift,
+                "hours": rec.hours,
+                "is_ph": is_ph,
+            })
+
+    return {
+        "staff": canon,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "total_days": total_days,
+        "periods": periods,
+        "swaps_needed": swaps_needed,
+    }
+
+
+def suggest_shift_hour_topup(
+    roster: RosterData,
+    staff_name: str,
+    year_month: str | None = None,
+    today: date | None = None,
+    unavailable: list[str] | str | set[date] | None = None,
+    top_n: int = 5,
+) -> dict:
+    canon = roster.resolve_staff(staff_name)
+    if canon is None:
+        raise ValueError(f"Unknown staff '{staff_name}'. Known staff: {', '.join(roster.staff)}")
+    eff_today = today or date.today()
+    blocked_dates = unavailable if isinstance(unavailable, set) else parse_unavailable_dates(unavailable)
+    work_roster = _clone_roster_with_unavailable(roster, canon, blocked_dates, set())
+
+    monthly_raw = compute_monthly_shift_duty_hours(roster, canon)
+    months_report = [
+        {
+            "month": ym,
+            "shift_duty_hours": hrs,
+            "threshold": SHIFT_DUTY_BONUS_THRESHOLD,
+            "bonus_met": hrs >= SHIFT_DUTY_BONUS_THRESHOLD,
+            "deficit": round(max(0.0, SHIFT_DUTY_BONUS_THRESHOLD - hrs), 2),
+        }
+        for ym, hrs in monthly_raw.items()
+    ]
+
+    norm_ym: str | None = None
+    t_yr = roster.year
+    t_mo = eff_today.month
+    if year_month is not None:
+        m_ym = re.match(r"^(\d{4})[-/](\d{1,2})$", year_month.strip())
+        if not m_ym or not (1 <= int(m_ym.group(2)) <= 12):
+            raise ValueError(f"Invalid --month '{year_month}'. Expected YYYY-MM (e.g. 2027-04).")
+        t_yr, t_mo = int(m_ym.group(1)), int(m_ym.group(2))
+        norm_ym = f"{t_yr:04d}-{t_mo:02d}"
+
+    result: dict = {
+        "staff": canon,
+        "profile": roster.profile,
+        "bonus_applicable": roster.profile == "profile_a",
+        "threshold": SHIFT_DUTY_BONUS_THRESHOLD,
+        "months": months_report,
+        "target_month": norm_ym,
+        "topup_options": [],
+    }
+    if roster.profile != "profile_a":
+        return result
+
+    target_ym = norm_ym
+    if target_ym is None:
+        cur_ym = f"{eff_today.year:04d}-{eff_today.month:02d}"
+        for m in months_report:
+            if m["month"] >= cur_ym and m["deficit"] > 0:
+                target_ym = m["month"]
+                t_yr, t_mo = (int(x) for x in target_ym.split("-"))
+                break
+    result["target_month"] = target_ym
+    if not target_ym:
+        return result
+
+    cur_hrs = monthly_raw.get(target_ym, 0.0)
+    if cur_hrs >= SHIFT_DUTY_BONUS_THRESHOLD:
+        return result
+
+    cutoff = _published_roster_cutoff(work_roster)
+    target_dates = sorted(
+        d for d in work_roster.schedule
+        if d.year == t_yr and d.month == t_mo and d >= eff_today and (cutoff is None or d <= cutoff)
+    )
+    other_dates = sorted(
+        d for d in work_roster.schedule
+        if d >= eff_today and (cutoff is None or d <= cutoff)
+    )
+    eligible_partners = [s for s in work_roster.swap_eligible_staff if s != canon]
+
+    candidates_out: list[dict] = []
+    seen_pairs: set[tuple] = set()
+
+    for d_gain in target_dates:
+        is_ph_g = d_gain in work_roster.ph_dates
+        is_sat_ph_g = d_gain in work_roster.sat_ph_sundays
+        my_g = work_roster.schedule[d_gain][canon]
+        if not my_g.is_available_for_work:
+            continue
+        for p in eligible_partners:
+            p_g = work_roster.schedule[d_gain][p]
+            if not p_g.is_available_for_work or p_g.shift not in WORKING_SHIFTS:
+                continue
+            if p_g.shift in {"Night", "Sleeping"}:
+                continue
+            gain_s = shift_duty_hours(p_g.shift, d_gain, is_ph_g) - shift_duty_hours(my_g.shift, d_gain, is_ph_g)
+            if gain_s <= 0:
+                continue
+
+            if my_g.shift == "9-5" and p_g.shift == "1-9" and d_gain.weekday() < 5 and not is_ph_g:
+                form = _build_form(work_roster, canon, p, [(d_gain, "1-9", "9-5")])
+                opt = SwapOption(
+                    level=1, category="shift_hour_topup", score=0.0, partners=[p], forms=[form],
+                    summary=f"Take {p}'s {d_gain.isoformat()} 1-9 (in exchange for your 9-5) to gain +{gain_s:g}h shift duty hour in {target_ym}.",
+                    consecutive_ok=True,
+                )
+                passed, _ = verify_swap_option(work_roster, opt, eff_today)
+                if passed:
+                    warns, _ = evaluate_shift_duty_bonus_impact(roster, opt)
+                    key = (p, d_gain, None)
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        candidates_out.append({
+                            "partner": p,
+                            "gain_shift_duty_hours": gain_s,
+                            "new_month_total": round(cur_hrs + gain_s, 2),
+                            "reaches_bonus": (cur_hrs + gain_s) >= SHIFT_DUTY_BONUS_THRESHOLD,
+                            "partner_bonus_risk": bool(warns),
+                            "warnings": warns,
+                            "summary": opt.summary,
+                            "form_markdown": format_swap_form_md(form, True),
+                        })
+                continue
+
+            if my_g.shift == "Off" and d_gain.weekday() >= 5 and not is_ph_g and not is_sat_ph_g and p_g.shift in WEEKEND_SHIFTS:
+                need_h = p_g.hours
+                for d_pay in other_dates:
+                    if d_pay == d_gain or d_pay.weekday() < 5 or d_pay in work_roster.ph_dates or d_pay in work_roster.sat_ph_sundays:
+                        continue
+                    my_p = work_roster.schedule[d_pay][canon]
+                    if not my_p.is_available_for_work or my_p.shift not in WEEKEND_SHIFTS or abs(my_p.hours - need_h) > 1e-6:
+                        continue
+                    if not _staff_can_swap_day(work_roster, p, d_pay, "Off"):
+                        continue
+                    loss_in_target = (
+                        shift_duty_hours(my_p.shift, d_pay, False)
+                        if (d_pay.year == t_yr and d_pay.month == t_mo)
+                        else 0.0
+                    )
+                    net_gain = gain_s - loss_in_target
+                    if net_gain <= 0:
+                        continue
+                    form = _build_form(work_roster, canon, p, [(d_gain, p_g.shift, "Off"), (d_pay, "Off", my_p.shift)])
+                    opt = SwapOption(
+                        level=1, category="shift_hour_topup", score=0.0, partners=[p], forms=[form],
+                        summary=(
+                            f"Take {p}'s {d_gain.isoformat()} ({d_gain.strftime('%a')}) {p_g.shift} and give your "
+                            f"{d_pay.isoformat()} ({d_pay.strftime('%a')}) {my_p.shift} (+{net_gain:g}h shift duty hours in {target_ym})."
+                        ),
+                        consecutive_ok=True,
+                    )
+                    passed, _ = verify_swap_option(work_roster, opt, eff_today)
+                    if passed:
+                        warns, _ = evaluate_shift_duty_bonus_impact(roster, opt)
+                        key = (p, d_gain, d_pay)
+                        if key not in seen_pairs:
+                            seen_pairs.add(key)
+                            candidates_out.append({
+                                "partner": p,
+                                "gain_shift_duty_hours": net_gain,
+                                "new_month_total": round(cur_hrs + net_gain, 2),
+                                "reaches_bonus": (cur_hrs + net_gain) >= SHIFT_DUTY_BONUS_THRESHOLD,
+                                "partner_bonus_risk": bool(warns),
+                                "warnings": warns,
+                                "summary": opt.summary,
+                                "form_markdown": format_swap_form_md(form, True),
+                            })
+                        break
+
+    candidates_out.sort(key=lambda x: (x["partner_bonus_risk"], not x["reaches_bonus"], -x["gain_shift_duty_hours"], x["partner"]))
+    result["topup_options"] = candidates_out[:top_n]
+    return result
 
 
 def verify_swap_option(
@@ -1870,6 +2474,7 @@ def verify_custom_swap(
 
     valid_shifts = WORKING_SHIFTS | {"Off"}
     canon_shift_map = {s.lower(): s for s in valid_shifts}
+    canon_shift_map["9-6:36"] = "9-6:36pm"
     normalized_legs: list[tuple[date, str, str]] = []
     for dt, orig_after, partner_after in legs:
         if dt not in roster.schedule:
@@ -1953,6 +2558,48 @@ def verify_custom_swap(
     }
 
 
+def _solve_acquire_9_1(
+    roster: RosterData,
+    canon: str,
+    target_date: date,
+    candidates: list[str],
+    candidate_dates: list[date],
+    prefer_set: set[str],
+) -> list[SwapOption]:
+    out: list[SwapOption] = []
+    cutoff = _published_roster_cutoff(roster)
+    wknd_dates = [
+        d for d in candidate_dates
+        if d != target_date and d.weekday() >= 5 and d not in roster.ph_dates and d not in roster.sat_ph_sundays
+        and (cutoff is None or d <= cutoff)
+    ]
+    for p in candidates:
+        if not _staff_can_swap_day(roster, p, target_date, "9-1"):
+            continue
+        for d2 in wknd_dates:
+            if not (_staff_can_swap_day(roster, canon, d2, "9-1") and _staff_can_swap_day(roster, p, d2, "Off")):
+                continue
+            form = _build_form(roster, canon, p, [(target_date, "9-1", "Off"), (d2, "Off", "9-1")])
+            ov = {canon: {target_date: "9-1", d2: "Off"}, p: {target_date: "Off", d2: "9-1"}}
+            opt = _validate_and_make_option(
+                roster=roster,
+                level=1,
+                category="acquire_9_1_for_ala",
+                target_date=target_date,
+                forms=[form],
+                overrides_by_staff=ov,
+                payback_dates=[d2],
+                prefer=prefer_set,
+                summary=(
+                    f"Acquire {p}'s {target_date.isoformat()} 9-1 (4h) to convert into ALA (+4h gain); "
+                    f"{p} covers your {d2.isoformat()} 9-1 (4h)."
+                ),
+            )
+            if opt:
+                out.append(opt)
+    return out
+
+
 def find_swaps(
     roster: RosterData,
     staff_name: str,
@@ -1966,6 +2613,12 @@ def find_swaps(
     window_days: int | None = None,
     top_n: int = 5,
     max_level: int | None = None,
+    include_favor: bool = True,
+    include_auxiliary: bool = False,
+    mode: str = "swap-away",
+    partner_roster: RosterData | None = None,
+    avoid_coworkers: list[str] | None = None,
+    prefer_coworkers: list[str] | None = None,
 ) -> dict:
     canon = roster.resolve_staff(staff_name)
     if canon is None:
@@ -1996,18 +2649,21 @@ def find_swaps(
     is_wknd = target_date.weekday() >= 5
 
     released_target_ov: dict[date, str] = {}
-    if assign.shift in {"Night", "Sleeping"}:
-        dn_tmp = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
-        ds_tmp = dn_tmp + timedelta(days=1)
-        if dn_tmp.weekday() == calendar.SATURDAY and ds_tmp in work_roster.schedule:
-            released_target_ov = {dn_tmp: "Off", ds_tmp: "Off"}
-    elif is_sat_ph_sun and assign.shift in WORKING_SHIFTS:
-        released_target_ov = {target_date: "Off"}
+    if mode == "swap-away":
+        if assign.shift in {"Night", "Sleeping"}:
+            dn_tmp = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
+            ds_tmp = dn_tmp + timedelta(days=1)
+            if dn_tmp.weekday() == calendar.SATURDAY and ds_tmp in work_roster.schedule:
+                released_target_ov = {dn_tmp: "Off", ds_tmp: "Off"}
+        elif is_sat_ph_sun and assign.shift in WORKING_SHIFTS:
+            released_target_ov = {target_date: "Off"}
     canon_released_srs = _released_sr_dates(work_roster, canon, released_target_ov)
     solve_roster = _clone_roster_with_released_sr(work_roster, canon, canon_released_srs)
 
     result_meta = {
         "staff": canon,
+        "profile": roster.profile,
+        "mode": mode,
         "target_date": target_date.isoformat(),
         "weekday": target_date.strftime("%a"),
         "current_shift": assign.shift,
@@ -2027,23 +2683,35 @@ def find_swaps(
         "notice": "",
     }
 
-    if assign.shift in LEAVE_OR_OFF:
-        result_meta["notice"] = f"{canon} is already '{assign.shift}' on {target_date.isoformat()} — no duty swap required."
-        return result_meta
-
-    if assign.shift == "9-5" and not is_wknd and not is_ph:
-        result_meta["notice"] = (
-            f"{canon} is already on Regular Day (9-5) on {target_date.isoformat()} — "
-            "no shift swap is needed to apply for Annual Leave."
-        )
-        return result_meta
-
     if target_date < eff_today:
         result_meta["notice"] = f"Target date {target_date.isoformat()} is in the past (today={eff_today.isoformat()})."
         return result_meta
 
+    if mode == "acquire-9-1":
+        if target_date.weekday() != calendar.SATURDAY or is_ph:
+            result_meta["notice"] = f"acquire-9-1 requires a non-PH Saturday (got {target_date.isoformat()} {target_date.strftime('%a')})."
+            return result_meta
+        if assign.shift != "Off":
+            result_meta["notice"] = f"{canon} is '{assign.shift}' on {target_date.isoformat()} — acquire-9-1 applies when you are Day Off on Saturday."
+            return result_meta
+    else:
+        if assign.shift in LEAVE_OR_OFF:
+            result_meta["notice"] = f"{canon} is already '{assign.shift}' on {target_date.isoformat()} — no duty swap required."
+            return result_meta
+        if assign.shift == "9-5" and not is_wknd and not is_ph:
+            result_meta["notice"] = (
+                f"{canon} is already on Regular Day (9-5) on {target_date.isoformat()} — "
+                "no shift swap is needed to apply for Annual Leave."
+            )
+            return result_meta
+
     if window_days is None:
-        window_days = 90 if (is_wknd or assign.shift in {"Night", "Sleeping"}) else 35
+        if mode == "acquire-9-1" or is_wknd or assign.shift in {"Night", "Sleeping"}:
+            window_days = 90
+        elif assign.shift in {"1-9", "9-6:36pm"}:
+            window_days = 60
+        else:
+            window_days = 35
 
     search_start = max(eff_today, target_date - timedelta(days=window_days))
     search_end = target_date + timedelta(days=window_days)
@@ -2053,9 +2721,14 @@ def find_swaps(
         and d >= eff_today
         and (d.year, d.month) not in blocked_months
     )
-    candidates = [s for s in solve_roster.staff if s not in avoid_set]
+    pool_staff = solve_roster.staff if include_auxiliary else solve_roster.swap_eligible_staff
+    candidates = [s for s in pool_staff if s not in avoid_set]
+    avoid_cw = list(avoid_coworkers or [])
+    prefer_cw = list(prefer_coworkers or [])
 
     def _matches_user_filters(opt: SwapOption) -> bool:
+        if not include_favor and opt.is_favor:
+            return False
         for form in opt.forms:
             for row in form.rows:
                 if row.orig_staff != canon:
@@ -2069,7 +2742,9 @@ def find_swaps(
     def _run_for_level(cap_lvl: int) -> tuple[list[SwapOption], list[dict]]:
         raw_opts: list[SwapOption] = []
         raw_fb: list[dict] = []
-        if assign.shift in {"Night", "Sleeping"}:
+        if mode == "acquire-9-1":
+            raw_opts.extend(_solve_acquire_9_1(solve_roster, canon, target_date, candidates, candidate_dates, prefer_set))
+        elif assign.shift in {"Night", "Sleeping"}:
             d_night = target_date if assign.shift == "Night" else target_date - timedelta(days=1)
             d_sleep = d_night + timedelta(days=1)
             if d_night not in solve_roster.schedule or d_sleep not in solve_roster.schedule:
@@ -2087,7 +2762,9 @@ def find_swaps(
             )
         elif assign.shift in WEEKDAY_SPECIALS and not is_wknd:
             raw_opts.extend(
-                _solve_weekday_special(solve_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set)
+                _solve_weekday_special(
+                    solve_roster, canon, target_date, assign.shift, candidates, candidate_dates, prefer_set, max_level=cap_lvl
+                )
             )
         elif is_wknd and assign.shift in WEEKEND_SHIFTS:
             raw_opts.extend(
@@ -2100,14 +2777,24 @@ def find_swaps(
             if not _matches_user_filters(opt):
                 continue
             passed, checks = verify_swap_option(work_roster, opt, eff_today)
-            if passed:
-                opt.verified = True
-                opt.verification_checks = checks
-                ver.append(opt)
+            if not passed:
+                continue
+            cw_ok, cw_bonus, cw_notes = _evaluate_coworker_filters(
+                work_roster, canon, opt, avoid_cw, prefer_cw, partner_roster=partner_roster, keep_dates=keep_dates
+            )
+            if not cw_ok:
+                continue
+            sh_warns, sh_pen = evaluate_shift_duty_bonus_impact(roster, opt)
+            opt.shift_hour_warnings = sh_warns
+            opt.coworker_notes = cw_notes
+            opt.score = round(opt.score + cw_bonus - sh_pen, 1)
+            opt.verified = True
+            opt.verification_checks = checks
+            ver.append(opt)
         return ver, raw_fb
 
     def _dedupe(ver_list: list[SwapOption], cap: int) -> list[SwapOption]:
-        ver_list.sort(key=lambda o: (o.level, -o.score, o.partners[0] if o.partners else ""))
+        ver_list.sort(key=lambda o: (o.level, 1 if o.is_favor else 0, -o.score, o.partners[0] if o.partners else ""))
         out_list: list[SwapOption] = []
         seen_keys: set[tuple] = set()
         partner_counts: dict[tuple[int, tuple[str, ...]], int] = defaultdict(int)
@@ -2206,6 +2893,7 @@ def _solve_weekday_special(
     candidates: list[str],
     candidate_dates: list[date],
     prefer_set: set[str],
+    max_level: int = 2,
 ) -> list[SwapOption]:
     out: list[SwapOption] = []
     sh_h = SHIFT_HOURS[shift_code]
@@ -2233,7 +2921,7 @@ def _solve_weekday_special(
             if opt:
                 out.append(opt)
 
-    if shift_code in {"9-6", "1-9"}:
+    if shift_code in {"9-6", "9-6:36pm", "1-9"}:
         for p in candidates:
             if not _staff_can_swap_day(roster, p, target_date, "9-5"):
                 continue
@@ -2301,17 +2989,17 @@ def _solve_weekday_special(
                         break
                 if clear_form:
                     break
-        elif b_shift == "9-6":
+        elif b_shift in {"9-6", "9-6:36pm"}:
             for c in helpers:
                 if c == b:
                     continue
                 for d_bc in candidate_dates:
                     if d_bc == target_date or d_bc.weekday() >= 5 or d_bc in roster.ph_dates:
                         continue
-                    if _staff_can_swap_day(roster, c, d_bc, "9-6") and _staff_can_swap_day(roster, b, d_bc, "9-5"):
-                        clear_form = _build_form(roster, b, c, [(target_date, "9-5", "9-6"), (d_bc, "9-6", "9-5")])
+                    if _staff_can_swap_day(roster, c, d_bc, b_shift) and _staff_can_swap_day(roster, b, d_bc, "9-5"):
+                        clear_form = _build_form(roster, b, c, [(target_date, "9-5", b_shift), (d_bc, b_shift, "9-5")])
                         clear_helper = c
-                        clear_ov = {b: {d_bc: "9-6"}, c: {target_date: "9-6", d_bc: "9-5"}}
+                        clear_ov = {b: {d_bc: b_shift}, c: {target_date: b_shift, d_bc: "9-5"}}
                         break
                 if clear_form:
                     break
@@ -2388,6 +3076,95 @@ def _solve_weekday_special(
                 if opt:
                     out.append(opt)
                     break
+
+    if max_level >= 3 and shift_code == "9-6:36pm":
+        cutoff = _published_roster_cutoff(roster)
+        wknd_dates = [
+            d for d in candidate_dates
+            if d.weekday() >= 5 and d not in roster.ph_dates and d not in roster.sat_ph_sundays
+            and (cutoff is None or d <= cutoff)
+        ]
+        l3_added = 0
+        for p in sorted(candidates, key=lambda x: (x not in prefer_set, x)):
+            if not _staff_can_swap_day(roster, p, target_date, "9-5"):
+                continue
+            extra_9636 = [
+                d for d in candidate_dates
+                if d != target_date and d.weekday() < 5 and d not in roster.ph_dates
+                and _staff_can_swap_day(roster, canon, d, "9-6:36pm")
+                and _staff_can_swap_day(roster, p, d, "9-5")
+            ]
+            if len(extra_9636) < 4:
+                continue
+            extra_9636.sort(key=lambda d: (abs((d - target_date).days), d))
+            five_days = [target_date] + extra_9636[:4]
+            base_legs = [(d, "9-5", "9-6:36pm") for d in five_days]
+            base_c_ov = {d: "9-5" for d in five_days}
+            base_p_ov = {d: "9-6:36pm" for d in five_days}
+            matched_p = False
+
+            for dw in wknd_dates:
+                pr = roster.schedule[dw][p]
+                if not (pr.is_available_for_work and pr.shift in {"9-5", "1-9"} and abs(pr.hours - 8.0) < 1e-6):
+                    continue
+                if not _staff_can_swap_day(roster, canon, dw, "Off"):
+                    continue
+                form_l3 = _build_form(roster, canon, p, base_legs + [(dw, pr.shift, "Off")])
+                opt_l3 = _validate_and_make_option(
+                    roster=roster,
+                    level=3,
+                    category="level3_multiday_9636_bridge",
+                    target_date=target_date,
+                    forms=[form_l3],
+                    overrides_by_staff={canon: {**base_c_ov, dw: pr.shift}, p: {**base_p_ov, dw: "Off"}},
+                    payback_dates=extra_9636[:4] + [dw],
+                    prefer=prefer_set,
+                    summary=(
+                        f"Multi-day 9-6:36pm combo with {p}: {p} covers five 9-6:36pm shifts ({', '.join(d.strftime('%d/%m') for d in five_days)}, 48h); "
+                        f"you cover five 9-5s (40h) + {p}'s {dw.isoformat()} {pr.shift} (8h)."
+                    ),
+                )
+                if opt_l3:
+                    out.append(opt_l3)
+                    l3_added += 1
+                    matched_p = True
+                    break
+
+            if not matched_p:
+                p_4h = [
+                    dw for dw in wknd_dates
+                    if _staff_can_swap_day(roster, p, dw, "9-1") and _staff_can_swap_day(roster, canon, dw, "Off")
+                ]
+                for i in range(len(p_4h)):
+                    for j in range(i + 1, len(p_4h)):
+                        d1, d2 = p_4h[i], p_4h[j]
+                        form_l3 = _build_form(roster, canon, p, base_legs + [(d1, "9-1", "Off"), (d2, "9-1", "Off")])
+                        opt_l3 = _validate_and_make_option(
+                            roster=roster,
+                            level=3,
+                            category="level3_multiday_9636_bridge",
+                            target_date=target_date,
+                            forms=[form_l3],
+                            overrides_by_staff={
+                                canon: {**base_c_ov, d1: "9-1", d2: "9-1"},
+                                p: {**base_p_ov, d1: "Off", d2: "Off"},
+                            },
+                            payback_dates=extra_9636[:4] + [d1, d2],
+                            prefer=prefer_set,
+                            summary=(
+                                f"Multi-day 9-6:36pm combo with {p}: {p} covers five 9-6:36pm shifts ({', '.join(d.strftime('%d/%m') for d in five_days)}, 48h); "
+                                f"you cover five 9-5s (40h) + two 9-1 shifts ({d1.strftime('%d/%m')}, {d2.strftime('%d/%m')}, 8h)."
+                            ),
+                        )
+                        if opt_l3:
+                            out.append(opt_l3)
+                            l3_added += 1
+                            matched_p = True
+                            break
+                    if matched_p:
+                        break
+            if l3_added >= MAX_LEVEL3_9636_OPTIONS:
+                break
 
     return out
 
@@ -3422,6 +4199,8 @@ def _apply_pending_swaps(roster: RosterData, pending_swaps: list[dict]) -> Roste
             leave_slots=cur_roster.leave_slots,
             strike_audit=cur_roster.strike_audit,
             sat_ph_sundays=cur_roster.sat_ph_sundays,
+            profile=cur_roster.profile,
+            auxiliary_staff=cur_roster.auxiliary_staff,
         )
     return cur_roster
 
@@ -3437,6 +4216,17 @@ def _load_effective_roster(args: argparse.Namespace) -> tuple[RosterData, list[d
     return _apply_pending_swaps(roster, pending), pending
 
 
+def _load_optional_partner_roster(args: argparse.Namespace) -> RosterData | None:
+    p_xlsx = getattr(args, "partner_xlsx", None)
+    if p_xlsx:
+        return parse_roster_xlsx(Path(p_xlsx).expanduser().resolve())
+    cfg = _load_config(Path(args.data_dir))
+    rp = cfg.get("partner_roster_path")
+    if rp and Path(rp).exists():
+        return parse_roster_xlsx(Path(rp))
+    return None
+
+
 def cmd_import(args: argparse.Namespace) -> int:
     src = Path(args.xlsx).expanduser().resolve()
     roster = parse_roster_xlsx(src)
@@ -3449,8 +4239,10 @@ def cmd_import(args: argparse.Namespace) -> int:
     cfg["roster_path"] = str(dst)
     cfg["roster_original_name"] = src.name
     cfg["roster_year"] = roster.year
+    cfg["roster_profile"] = roster.profile
     cfg["imported_at"] = datetime.now().isoformat(timespec="seconds")
-    cfg["staff_count"] = len(roster.staff)
+    cfg["staff_count"] = len(roster.swap_eligible_staff)
+    cfg["auxiliary_staff_count"] = len(roster.auxiliary_staff)
     cfg["ph_count"] = len(roster.ph_dates)
     cfg["pending_swaps"] = []
     _save_config(data_dir, cfg)
@@ -3459,12 +4251,47 @@ def cmd_import(args: argparse.Namespace) -> int:
         "saved_to": str(dst),
         "original_name": src.name,
         "year": roster.year,
-        "staff_count": len(roster.staff),
-        "staff": roster.staff,
+        "profile": roster.profile,
+        "staff_count": len(roster.swap_eligible_staff),
+        "staff": roster.swap_eligible_staff,
+        "auxiliary_staff": sorted(roster.auxiliary_staff),
         "ph_count": len(roster.ph_dates),
         "ph_dates": sorted(d.isoformat() for d in roster.ph_dates),
         "total_days_parsed": len(roster.schedule),
         "cleared_stale_pending_swaps": prev_pending,
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_import_partner(args: argparse.Namespace) -> int:
+    data_dir = Path(args.data_dir)
+    cfg = _load_config(data_dir)
+    if args.clear:
+        cfg.pop("partner_roster_path", None)
+        cfg.pop("partner_roster_original_name", None)
+        cfg.pop("partner_roster_profile", None)
+        _save_config(data_dir, cfg)
+        print(json.dumps({"status": "cleared_partner_roster"}, indent=2, ensure_ascii=False))
+        return 0
+    if not args.xlsx:
+        raise ValueError("Provide a partner .xlsx path or pass --clear.")
+    src = Path(args.xlsx).expanduser().resolve()
+    partner = parse_roster_xlsx(src)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    dst = data_dir / f"partner_roster_{partner.year}.xlsx"
+    shutil.copy2(src, dst)
+    cfg["partner_roster_path"] = str(dst)
+    cfg["partner_roster_original_name"] = src.name
+    cfg["partner_roster_profile"] = partner.profile
+    _save_config(data_dir, cfg)
+    print(json.dumps({
+        "status": "partner_imported",
+        "saved_to": str(dst),
+        "original_name": src.name,
+        "year": partner.year,
+        "profile": partner.profile,
+        "staff_count": len(partner.staff),
+        "auxiliary_staff": sorted(partner.auxiliary_staff),
     }, indent=2, ensure_ascii=False))
     return 0
 
@@ -3484,6 +4311,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     cfg = _load_config(data_dir)
     rp = cfg.get("roster_path")
     exists = bool(rp and Path(rp).exists())
+    prp = cfg.get("partner_roster_path")
+    partner_exists = bool(prp and Path(prp).exists())
     age_days = None
     if exists and cfg.get("imported_at"):
         dt = datetime.fromisoformat(cfg["imported_at"])
@@ -3505,6 +4334,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         "roster_ready": exists,
         "roster_original_name": cfg.get("roster_original_name"),
         "roster_year": cfg.get("roster_year"),
+        "roster_profile": cfg.get("roster_profile"),
+        "partner_roster_ready": partner_exists,
+        "partner_roster_original_name": cfg.get("partner_roster_original_name") if partner_exists else None,
         "imported_at": cfg.get("imported_at"),
         "age_days": age_days,
         "default_staff": cfg.get("default_staff"),
@@ -3638,6 +4470,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             })
     print(json.dumps({
         "staff": canon,
+        "profile": roster.profile,
         "date": dt.isoformat(),
         "dow": dt.strftime("%a"),
         "shift": rec.shift,
@@ -3653,12 +4486,83 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_plan_al(args: argparse.Namespace) -> int:
+    roster, applied_pending = _load_effective_roster(args)
+    d_start = _parse_user_date(args.start)
+    d_end = _parse_user_date(args.end)
+    res = plan_al_period(roster, args.staff, d_start, d_end)
+    res["pending_swaps_applied"] = len(applied_pending)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    print(f"AL / ALA Plan for {res['staff']}: {res['start_date']} .. {res['end_date']} ({res['total_days']} days)")
+    for p in res["periods"]:
+        print(f"  Period {p['period']} ({p['day_range']}, {p['start_date']}..{p['end_date']}): {p['advice']}")
+    if res["swaps_needed"]:
+        print("Swaps required before AL:")
+        for sw in res["swaps_needed"]:
+            print(f"  - {sw['date']} ({sw['dow']}): {sw['shift']} ({sw['hours']:g}h)")
+    else:
+        print("No duty swaps required in this range.")
+    return 0
+
+
+def cmd_shift_hours(args: argparse.Namespace) -> int:
+    roster, applied_pending = _load_effective_roster(args)
+    today = _parse_user_date(args.today) if args.today else date.today()
+    res = suggest_shift_hour_topup(
+        roster=roster,
+        staff_name=args.staff,
+        year_month=args.month,
+        today=today,
+        unavailable=args.unavailable,
+        top_n=args.top,
+    )
+    res["pending_swaps_applied"] = len(applied_pending)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Shift Duty Hours for {res['staff']} (profile={res['profile']}, threshold={res['threshold']:g}h)")
+    if not res["bonus_applicable"]:
+        print("Monthly 25h shift duty bonus does not apply to this roster profile.")
+        return 0
+    for m in res["months"]:
+        tag = "BONUS MET" if m["bonus_met"] else f"need +{m['deficit']:g}h"
+        print(f"  {m['month']}: {m['shift_duty_hours']:g}h ({tag})")
+    if res["topup_options"]:
+        print(f"\nVerified top-up swap ideas for {res['target_month']}:")
+        for idx, opt in enumerate(res["topup_options"], 1):
+            print(f"  #{idx} (+{opt['gain_shift_duty_hours']:g}h -> {opt['new_month_total']:g}h): {opt['summary']}")
+            for w in opt["warnings"]:
+                print(f"     [Warning] {w}")
+    return 0
+
+
+def cmd_coworkers(args: argparse.Namespace) -> int:
+    roster, applied_pending = _load_effective_roster(args)
+    partner_roster = _load_optional_partner_roster(args)
+    dt = _parse_user_date(args.date)
+    res = find_coworkers(roster, dt, shift_filter=args.shift, partner_roster=partner_roster)
+    res["pending_swaps_applied"] = len(applied_pending)
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Coworkers on {res['date']} ({res['dow']}) | PH={res['is_ph']} | Partner roster={res['partner_roster_loaded']}")
+    for sh, members in res["shifts"].items():
+        labels = [f"{m['staff']} ({m['roster']}{', aux' if m['auxiliary'] else ''})" for m in members]
+        print(f"  {sh}: {', '.join(labels)}")
+    return 0
+
+
 def cmd_find(args: argparse.Namespace) -> int:
     roster, applied_pending = _load_effective_roster(args)
+    partner_roster = _load_optional_partner_roster(args) if (args.avoid_coworker or args.prefer_coworker or args.partner_xlsx) else None
     dt = _parse_user_date(args.date)
     today = _parse_user_date(args.today) if args.today else date.today()
     prefer = [x.strip() for x in args.prefer.split(",") if x.strip()] if args.prefer else []
     avoid = [x.strip() for x in args.avoid.split(",") if x.strip()] if args.avoid else []
+    avoid_cw = [x.strip() for x in args.avoid_coworker.split(",") if x.strip()] if args.avoid_coworker else []
+    prefer_cw = [x.strip() for x in args.prefer_coworker.split(",") if x.strip()] if args.prefer_coworker else []
 
     res = find_swaps(
         roster=roster,
@@ -3673,6 +4577,12 @@ def cmd_find(args: argparse.Namespace) -> int:
         window_days=args.window,
         top_n=args.top,
         max_level=args.max_level,
+        include_favor=not args.no_favor,
+        include_auxiliary=args.include_auxiliary,
+        mode=args.mode,
+        partner_roster=partner_roster,
+        avoid_coworkers=avoid_cw,
+        prefer_coworkers=prefer_cw,
     )
     res["pending_swaps_applied"] = len(applied_pending)
 
@@ -3700,6 +4610,8 @@ def cmd_find(args: argparse.Namespace) -> int:
                 "consecutive_ok": o.consecutive_ok,
                 "consecutive_notes": o.consecutive_notes,
                 "sr_reminders": o.sr_reminders,
+                "shift_hour_warnings": o.shift_hour_warnings,
+                "coworker_notes": o.coworker_notes,
                 "forms_markdown": [format_swap_form_md(f, o.consecutive_ok) for f in o.forms],
                 "forms": [
                     {
@@ -3762,6 +4674,10 @@ def cmd_find(args: argparse.Namespace) -> int:
             print(f"  [Rest/Streak Check] {nt}")
         for sr in opt.sr_reminders:
             print(f"  [SR Confirmed] {sr}")
+        for sw in opt.shift_hour_warnings:
+            print(f"  [Shift Hour Bonus Risk] {sw}")
+        for cw in opt.coworker_notes:
+            print(f"  [Coworker Match] {cw}")
         for f_idx, form in enumerate(opt.forms, start=1):
             if len(opt.forms) > 1:
                 print(f"\n--- Form {f_idx} of {len(opt.forms)} ---")
@@ -3772,10 +4688,17 @@ def cmd_find(args: argparse.Namespace) -> int:
 
 
 def _parse_leg_spec(spec: str) -> tuple[date, str, str]:
-    parts = [p.strip() for p in spec.split(":")]
-    if len(parts) != 3 or not all(parts):
+    if ":" not in spec:
         raise ValueError(f"Invalid --leg '{spec}'. Expected DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5).")
-    return _parse_user_date(parts[0]), parts[1], parts[2]
+    dt_str, rest = spec.split(":", 1)
+    shift_parts = [p.strip() for p in re.split(r":(?!36(?:pm)?(?:\s*:|\s*$))", rest, flags=re.IGNORECASE)]
+    if not dt_str.strip() or len(shift_parts) != 2 or not all(shift_parts):
+        raise ValueError(f"Invalid --leg '{spec}'. Expected DATE:ORIG_AFTER:PARTNER_AFTER (e.g. 2027-01-31:Off:9-5).")
+    norm = [
+        "9-6:36pm" if s.lower() == "9-6:36" else s
+        for s in shift_parts
+    ]
+    return _parse_user_date(dt_str.strip()), norm[0], norm[1]
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -3827,6 +4750,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_imp.add_argument("xlsx", help="Path to your latest Leave & Relief Shift Calendar .xlsx")
     sp_imp.set_defaults(func=cmd_import)
 
+    sp_impp = sub.add_parser("import-partner", help="Optionally import or clear a secondary partner roster .xlsx for coworker lookups")
+    sp_impp.add_argument("xlsx", nargs="?", help="Path to optional secondary roster .xlsx")
+    sp_impp.add_argument("--clear", action="store_true", help="Remove saved partner roster")
+    sp_impp.set_defaults(func=cmd_import_partner)
+
     sp_st = sub.add_parser("status", help="Show active roster freshness, pending swaps, and saved settings")
     sp_st.set_defaults(func=cmd_status)
 
@@ -3853,19 +4781,54 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ins.add_argument("--no-pending", action="store_true", help="Inspect raw roster without pending swap overlay")
     sp_ins.set_defaults(func=cmd_inspect)
 
+    sp_al = sub.add_parser("plan-al", help="Analyze continuous annual leave periods for ALA eligibility, Sat-PH savings, and required swaps")
+    sp_al.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
+    sp_al.add_argument("--staff", required=True, help="Staff name or alias")
+    sp_al.add_argument("--start", required=True, help="Leave start date (YYYY-MM-DD or DD/MM/YYYY)")
+    sp_al.add_argument("--end", required=True, help="Leave end date (YYYY-MM-DD or DD/MM/YYYY)")
+    sp_al.add_argument("--no-pending", action="store_true", help="Inspect raw roster without pending swap overlay")
+    sp_al.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_al.set_defaults(func=cmd_plan_al)
+
+    sp_sh = sub.add_parser("shift-hours", help="Check monthly Shift Duty Hours (>=25h bonus threshold) and suggest top-up swaps")
+    sp_sh.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
+    sp_sh.add_argument("--staff", required=True, help="Staff name or alias")
+    sp_sh.add_argument("--month", help="Target month YYYY-MM for top-up suggestions (optional)")
+    sp_sh.add_argument("--today", help="Reference 'today' date (YYYY-MM-DD)")
+    sp_sh.add_argument("--unavailable", help="Comma-separated unavailable dates or ranges")
+    sp_sh.add_argument("--top", type=int, default=5, help="Max top-up options (default: 5)")
+    sp_sh.add_argument("--no-pending", action="store_true", help="Ignore pending swap overlay")
+    sp_sh.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_sh.set_defaults(func=cmd_shift_hours)
+
+    sp_cw = sub.add_parser("coworkers", help="List staff working on a date/shift across primary and optional partner rosters")
+    sp_cw.add_argument("--xlsx", help="Explicit primary .xlsx path (optional if imported)")
+    sp_cw.add_argument("--partner-xlsx", help="Optional secondary partner .xlsx path")
+    sp_cw.add_argument("--date", required=True, help="Date to inspect (YYYY-MM-DD or DD/MM/YYYY)")
+    sp_cw.add_argument("--shift", help="Optional shift filter (e.g. Night, 1-9, 9-5)")
+    sp_cw.add_argument("--no-pending", action="store_true", help="Ignore pending swap overlay on primary roster")
+    sp_cw.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp_cw.set_defaults(func=cmd_coworkers)
+
     sp_find = sub.add_parser("find", help="Find ranked valid duty swap options and Shift Duty Swapping forms")
     sp_find.add_argument("--xlsx", help="Explicit .xlsx path (optional if imported)")
+    sp_find.add_argument("--partner-xlsx", help="Optional secondary partner .xlsx path for coworker filtering")
     sp_find.add_argument("--staff", required=True, help="Requesting staff name or alias")
-    sp_find.add_argument("--date", required=True, help="Date to swap away (YYYY-MM-DD or DD/MM/YYYY)")
+    sp_find.add_argument("--date", required=True, help="Date to swap away (or Day 1 Saturday for acquire-9-1)")
+    sp_find.add_argument("--mode", choices=["swap-away", "acquire-9-1"], default="swap-away", help="Swap objective mode")
     sp_find.add_argument("--today", help="Reference 'today' date to forbid past swaps (YYYY-MM-DD)")
     sp_find.add_argument("--prefer", help="Comma-separated preferred colleagues to boost")
     sp_find.add_argument("--avoid", help="Comma-separated colleagues to exclude")
+    sp_find.add_argument("--avoid-coworker", help="Comma-separated coworkers to avoid working alongside on acquired shifts")
+    sp_find.add_argument("--prefer-coworker", help="Comma-separated coworkers to prefer working alongside on acquired shifts")
     sp_find.add_argument("--unavailable", help="Comma-separated planned AL/unavailable dates or ranges (e.g. 2027-01-23..2027-01-31,2027-02-05..2027-02-28)")
     sp_find.add_argument("--avoid-months", help="Comma-separated months to skip for payback shifts (e.g. 2,3 or 2027-02,Mar)")
     sp_find.add_argument("--avoid-shifts", help="Comma-separated shift codes you prefer not to take in return (e.g. Night,1-9,9-6)")
-    sp_find.add_argument("--window", type=int, help="Search window in days (default: 35 weekday, 90 weekend/night)")
+    sp_find.add_argument("--window", type=int, help="Search window in days (default: 35/60 weekday, 90 weekend/night)")
     sp_find.add_argument("--top", type=int, default=5, help="Max options to return (default: 5)")
     sp_find.add_argument("--max-level", type=int, choices=[0, 1, 2, 3], help="Max difficulty tier (0..3; omit for auto-expansion)")
+    sp_find.add_argument("--no-favor", action="store_true", help="Exclude 1-9 same-day no-payback favors")
+    sp_find.add_argument("--include-auxiliary", action="store_true", help="Include auxiliary non-Balance staff in swap candidates")
     sp_find.add_argument("--no-pending", action="store_true", help="Ignore locked pending swaps in this search")
     sp_find.add_argument("--json", action="store_true", help="Output structured JSON")
     sp_find.set_defaults(func=cmd_find)

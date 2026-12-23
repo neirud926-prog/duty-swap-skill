@@ -1189,6 +1189,450 @@ class TestSessionOverlayCommands(unittest.TestCase):
             self.assertEqual(reimp_data["cleared_stale_pending_swaps"], 1)
 
 
+def _build_profile_b_xlsx(path: Path) -> None:
+    entries = [
+        "Name", "Alex", "Blair", "Casey", "Devon",
+        "Sleeping", "9-6:36pm", "1-9", "Night", "9-5", "9-1", "Day Off",
+        "SENIOR LEAD", "QUEUING PRIORITY", "MEETING, S/L AND TRAINING",
+        "Robin", "Casey (SR for 2/1/2027)", "Blair (SR on 9/1/2027)",
+    ]
+    idx = {s: i for i, s in enumerate(entries)}
+
+    def sc(ref: str, key: str) -> str:
+        return f'<c r="{ref}" t="s"><v>{idx[key]}</v></c>'
+
+    def nc(ref: str, num: int) -> str:
+        return f'<c r="{ref}"><v>{num}</v></c>'
+
+    sst = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{len(entries)}" uniqueCount="{len(entries)}">'
+        + "".join(f"<si><t>{s}</t></si>" for s in entries)
+        + "</sst>"
+    )
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="1"><font><name val="Calibri"/></font></fonts>'
+        '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellXfs count="1"><xf fontId="0" fillId="0" borderId="0"/></cellXfs>'
+        "</styleSheet>"
+    )
+    wb = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Balance" sheetId="1" r:id="rId1"/><sheet name="Jan27" sheetId="2" r:id="rId2"/></sheets>'
+        "</workbook>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+        "</Relationships>"
+    )
+    bal = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="1">{sc("A1", "Name")}</row>'
+        f'<row r="2">{sc("A2", "Alex")}</row>'
+        f'<row r="3">{sc("A3", "Blair")}</row>'
+        f'<row r="4">{sc("A4", "Casey")}</row>'
+        f'<row r="5">{sc("A5", "Devon")}</row>'
+        "</sheetData></worksheet>"
+    )
+    jan = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+        f'<row r="4">{nc("Y4", 1)}{nc("AD4", 2)}</row>'
+        f'<row r="7">{sc("Y7", "Sleeping")}</row>'
+        f'<row r="8">{sc("Y8", "Alex")}</row>'
+        f'<row r="11">{sc("Y11", "9-5")}</row>'
+        f'<row r="12">{sc("Y12", "Robin")}{sc("AD12", "Sleeping")}{sc("AE12", "9-5")}{sc("AF12", "1-9")}{sc("AG12", "Night")}</row>'
+        f'<row r="13">{sc("AD13", "Blair")}{sc("AE13", "Robin")}{sc("AF13", "Alex")}{sc("AG13", "Blair (SR on 9/1/2027)")}</row>'
+        f'<row r="14">{sc("AG14", "Robin")}</row>'
+        f'<row r="15">{sc("AD15", "9-1")}</row>'
+        f'<row r="16">{sc("AD16", "Devon")}</row>'
+        f'<row r="18">{sc("AD18", "Day Off")}</row>'
+        f'<row r="19">{sc("AD19", "Casey (SR for 2/1/2027)")}</row>'
+        f'<row r="23">{nc("A23", 3)}{nc("E23", 4)}{nc("J23", 5)}</row>'
+        f'<row r="24">{sc("A24", "Sleeping")}</row>'
+        f'<row r="25">{sc("A25", "Blair")}{sc("B25", "Robin")}</row>'
+        f'<row r="26">{sc("E26", "SENIOR LEAD")}</row>'
+        f'<row r="27">{sc("E27", "Devon")}</row>'
+        f'<row r="29">{sc("E29", "QUEUING PRIORITY")}</row>'
+        f'<row r="31">{sc("E31", "Sleeping")}{sc("F31", "9-6:36pm")}{sc("G31", "1-9")}{sc("H31", "Night")}{sc("J31", "Sleeping")}{sc("K31", "9-6:36pm")}{sc("L31", "1-9")}{sc("M31", "Night")}</row>'
+        f'<row r="32">{sc("F32", "Alex")}{sc("G32", "Casey")}{sc("H32", "Blair")}{sc("J32", "Blair")}{sc("K32", "Devon")}</row>'
+        f'<row r="33">{sc("G33", "Robin")}{sc("H33", "Robin")}{sc("J33", "Robin")}</row>'
+        "</sheetData></worksheet>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("xl/workbook.xml", wb)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels)
+        zf.writestr("xl/sharedStrings.xml", sst)
+        zf.writestr("xl/styles.xml", styles)
+        zf.writestr("xl/worksheets/sheet1.xml", bal)
+        zf.writestr("xl/worksheets/sheet2.xml", jan)
+
+
+class TestMultiProfileParser(unittest.TestCase):
+    def test_profile_b_detection_multistaff_9636_senior_row_and_auxiliary_staff(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "profile_b.xlsx"
+            _build_profile_b_xlsx(xlsx)
+            roster = ds.parse_roster_xlsx(xlsx)
+
+            self.assertEqual(roster.profile, "profile_b")
+            self.assertIn("Robin", roster.auxiliary_staff)
+            self.assertNotIn("Robin", roster.swap_eligible_staff)
+            self.assertIn(date(2027, 1, 1), roster.ph_dates)
+            self.assertEqual(roster.schedule[date(2027, 1, 2)]["Blair"].shift, "Night")
+            self.assertEqual(roster.schedule[date(2027, 1, 2)]["Robin"].shift, "Night")
+            self.assertEqual(roster.schedule[date(2027, 1, 2)]["Casey"].shift, "SR")
+            self.assertEqual(roster.schedule[date(2027, 1, 3)]["Blair"].shift, "Sleeping")
+            self.assertEqual(roster.schedule[date(2027, 1, 3)]["Robin"].shift, "Sleeping")
+            self.assertEqual(roster.schedule[date(2027, 1, 4)]["Alex"].shift, "9-6:36pm")
+            self.assertAlmostEqual(roster.schedule[date(2027, 1, 4)]["Alex"].hours, 9.6)
+            self.assertEqual(roster.schedule[date(2027, 1, 4)]["Devon"].shift, "9-5")
+            self.assertEqual(roster.schedule[date(2027, 1, 4)]["Casey"].shift, "1-9")
+            self.assertEqual(roster.schedule[date(2027, 1, 4)]["Robin"].shift, "Night")
+
+            res = ds.find_swaps(roster, "Alex", date(2027, 1, 4), today=date(2027, 1, 1))
+            partners = {p for o in res["options"] for p in o.partners}
+            self.assertIn("Devon", partners)
+            self.assertNotIn("Robin", partners)
+
+            cw = ds.find_coworkers(roster, date(2027, 1, 4), shift_filter="Night")
+            night_names = {m["staff"] for m in cw["shifts"].get("Night", [])}
+            self.assertEqual(night_names, {"Blair", "Robin"})
+
+
+class TestFairPaybackAlaShiftHoursAnd9636(unittest.TestCase):
+    def test_fair_payback_strictly_outranks_1_9_favor_and_no_favor_flag_hides_favors(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair", "Casey"],
+            date(2027, 3, 1),
+            80,
+            overrides={
+                (date(2027, 5, 7), "Alex"): "1-9",
+                (date(2027, 3, 29), "Blair"): "1-9",
+            },
+        )
+        res = ds.find_swaps(roster, "Alex", date(2027, 5, 7), today=date(2027, 3, 1), top_n=5)
+        self.assertTrue(res["options"])
+        self.assertEqual(res["options"][0].category, "reciprocal_same_shift")
+        self.assertFalse(res["options"][0].is_favor)
+        self.assertEqual(res["options"][0].partners, ["Blair"])
+
+        res_no_fav = ds.find_swaps(roster, "Alex", date(2027, 5, 7), today=date(2027, 3, 1), include_favor=False)
+        self.assertTrue(all(not o.is_favor for o in res_no_fav["options"]))
+
+    def test_9636_level3_five_days_equals_five_95_plus_8h_weekend(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            35,
+            overrides={
+                (date(2027, 4, 5), "Alex"): "9-6:36pm",
+                (date(2027, 4, 6), "Alex"): "9-6:36pm",
+                (date(2027, 4, 7), "Alex"): "9-6:36pm",
+                (date(2027, 4, 8), "Alex"): "9-6:36pm",
+                (date(2027, 4, 9), "Alex"): "9-6:36pm",
+                (date(2027, 4, 17), "Blair"): "9-5",
+            },
+        )
+        roster.profile = "profile_b"
+        res = ds.find_swaps(roster, "Alex", date(2027, 4, 5), today=date(2027, 4, 1))
+        l3 = [o for o in res["options"] if o.category == "level3_multiday_9636_bridge"]
+        self.assertTrue(l3, "Expected Level 3 5x 9-6:36pm <-> 5x 9-5 + 8h swap")
+        self.assertTrue(l3[0].verified)
+        self.assertAlmostEqual(l3[0].forms[0].orig_total_before, 48.0)
+        self.assertAlmostEqual(l3[0].forms[0].orig_total_after, 48.0)
+
+    def test_plan_al_period_sat_ph_savings_day8_warning_and_acquire_9_1_mode(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            45,
+            ph_dates={date(2027, 5, 1)},
+            overrides={
+                (date(2027, 5, 7), "Alex"): "1-9",
+                (date(2027, 5, 8), "Alex"): "1-9",
+                (date(2027, 4, 10), "Blair"): "9-1",
+                (date(2027, 4, 24), "Alex"): "9-1",
+            },
+        )
+        plan = ds.plan_al_period(roster, "Alex", date(2027, 5, 1), date(2027, 5, 9))
+        self.assertEqual(len(plan["periods"]), 2)
+        self.assertEqual(plan["periods"][0]["status"], "sat_ph_plus_ala_saves_1_day")
+        self.assertEqual(plan["periods"][1]["status"], "incomplete_period_no_ala")
+        self.assertFalse(plan["periods"][1]["ala_eligible"])
+        self.assertEqual([s["date"] for s in plan["swaps_needed"]], ["2027-05-07", "2027-05-08"])
+
+        plan_off = ds.plan_al_period(roster, "Alex", date(2027, 4, 10), date(2027, 4, 16))
+        self.assertEqual(plan_off["periods"][0]["status"], "sat_off_can_acquire_9_1")
+
+        res_acq = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 4, 1), mode="acquire-9-1")
+        self.assertTrue(res_acq["options"])
+        self.assertEqual(res_acq["options"][0].category, "acquire_9_1_for_ala")
+        self.assertTrue(res_acq["options"][0].verified)
+
+    def test_shift_duty_hours_25h_bonus_warning_profile_a_only_and_topup(self) -> None:
+        self.assertEqual(ds.shift_duty_hours("1-9", date(2027, 4, 5), False), 1.0)
+        self.assertEqual(ds.shift_duty_hours("Night", date(2027, 4, 5), False), 3.0)
+        self.assertEqual(ds.shift_duty_hours("Sleeping", date(2027, 4, 6), False), 8.0)
+        self.assertEqual(ds.shift_duty_hours("Sleeping", date(2027, 4, 11), False), 9.0)
+        self.assertEqual(ds.shift_duty_hours("9-5", date(2027, 4, 11), False), 8.0)
+        self.assertEqual(ds.shift_duty_hours("9-5", date(2027, 4, 10), False), 0.0)
+        self.assertEqual(ds.shift_duty_hours("9-9", date(2027, 4, 10), False), 1.0)
+        self.assertEqual(ds.shift_duty_hours("9-9", date(2027, 4, 11), False), 12.0)
+
+        roster = _make_roster(
+            ["Alex", "Blair", "Casey"],
+            date(2027, 4, 1),
+            45,
+            overrides={
+                (date(2027, 4, 4), "Blair"): "9-5",
+                (date(2027, 4, 11), "Blair"): "9-5",
+                (date(2027, 4, 18), "Blair"): "9-5",
+                (date(2027, 4, 5), "Blair"): "1-9",
+                (date(2027, 4, 6), "Blair"): "1-9",
+                (date(2027, 4, 10), "Alex"): "9-5",
+                (date(2027, 4, 25), "Casey"): "9-5",
+                (date(2027, 4, 17), "Alex"): "9-5",
+            },
+        )
+        totals = ds.compute_monthly_shift_duty_hours(roster, "Blair")
+        self.assertEqual(totals["2027-04"], 26.0)
+
+        res_a = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 4, 1), max_level=1)
+        blair_opts = [o for o in res_a["options"] if o.partners == ["Blair"]]
+        casey_opts = [o for o in res_a["options"] if o.partners == ["Casey"]]
+        self.assertTrue(blair_opts and casey_opts)
+        self.assertTrue(any("Blair 2027-04" in w and "<25h" in w for w in blair_opts[0].shift_hour_warnings))
+        self.assertGreater(casey_opts[0].score, blair_opts[0].score)
+
+        roster.profile = "profile_b"
+        res_b = ds.find_swaps(roster, "Alex", date(2027, 4, 10), today=date(2027, 4, 1), max_level=1)
+        blair_b = [o for o in res_b["options"] if o.partners == ["Blair"]]
+        self.assertTrue(blair_b)
+        self.assertEqual(blair_b[0].shift_hour_warnings, [])
+
+        roster.profile = "profile_a"
+        topup = ds.suggest_shift_hour_topup(roster, "Alex", year_month="2027-04", today=date(2027, 4, 1))
+        self.assertTrue(topup["bonus_applicable"])
+        self.assertTrue(topup["topup_options"])
+        self.assertGreater(topup["topup_options"][0]["gain_shift_duty_hours"], 0.0)
+
+    def test_cross_roster_coworker_avoid_and_prefer_filters(self) -> None:
+        primary = _make_roster(
+            ["Alex", "Blair", "Casey"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 5), "Alex"): "1-9",
+                (date(2027, 4, 12), "Blair"): "1-9",
+                (date(2027, 4, 13), "Casey"): "1-9",
+            },
+        )
+        partner = _make_roster(
+            ["P1", "P2"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 12), "P1"): "1-9",
+                (date(2027, 4, 13), "P2"): "1-9",
+            },
+        )
+        res_avoid = ds.find_swaps(
+            primary,
+            "Alex",
+            date(2027, 4, 5),
+            today=date(2027, 4, 1),
+            include_favor=False,
+            partner_roster=partner,
+            avoid_coworkers=["P1"],
+        )
+        self.assertEqual([o.partners[0] for o in res_avoid["options"]], ["Casey"])
+
+        res_pref = ds.find_swaps(
+            primary,
+            "Alex",
+            date(2027, 4, 5),
+            today=date(2027, 4, 1),
+            include_favor=False,
+            partner_roster=partner,
+            prefer_coworkers=["P2"],
+        )
+        self.assertEqual(res_pref["options"][0].partners, ["Casey"])
+        self.assertTrue(any("P2" in n for n in res_pref["options"][0].coworker_notes))
+
+
+class TestNewCliCommands(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        try:
+            sys.stdout = buf
+            rc = ds.main(argv)
+        finally:
+            sys.stdout = old_stdout
+        return rc, json.loads(buf.getvalue())
+
+    def test_import_partner_coworkers_plan_al_and_shift_hours_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_a = Path(td) / "roster_a.xlsx"
+            xlsx_b = Path(td) / "roster_b.xlsx"
+            data_dir = Path(td) / "data"
+            _build_minimal_xlsx(xlsx_a)
+            _build_profile_b_xlsx(xlsx_b)
+
+            rc_i, imp_a = self._run_cli(["--data-dir", str(data_dir), "import", str(xlsx_a)])
+            self.assertEqual(rc_i, 0)
+            self.assertEqual(imp_a["profile"], "profile_a")
+
+            rc_ip, imp_p = self._run_cli(["--data-dir", str(data_dir), "import-partner", str(xlsx_b)])
+            self.assertEqual(rc_ip, 0)
+            self.assertEqual(imp_p["profile"], "profile_b")
+
+            rc_st, st = self._run_cli(["--data-dir", str(data_dir), "status"])
+            self.assertEqual(rc_st, 0)
+            self.assertTrue(st["partner_roster_ready"])
+            self.assertEqual(st["roster_profile"], "profile_a")
+
+            rc_cw, cw = self._run_cli(["--data-dir", str(data_dir), "coworkers", "--date", "2027-01-02", "--shift", "Night", "--json"])
+            self.assertEqual(rc_cw, 0)
+            self.assertTrue(cw["partner_roster_loaded"])
+            self.assertIn("Blair", {m["staff"] for m in cw["shifts"].get("Night", [])})
+
+            rc_al, al_data = self._run_cli([
+                "--data-dir", str(data_dir), "plan-al", "--staff", "ML", "--start", "2027-01-01", "--end", "2027-01-04", "--json"
+            ])
+            self.assertEqual(rc_al, 0)
+            self.assertEqual(al_data["total_days"], 4)
+
+            rc_sh, sh_data = self._run_cli([
+                "--data-dir", str(data_dir), "shift-hours", "--staff", "ML", "--today", "2027-01-01", "--json"
+            ])
+            self.assertEqual(rc_sh, 0)
+            self.assertTrue(sh_data["bonus_applicable"])
+
+            rc_clr, clr_data = self._run_cli(["--data-dir", str(data_dir), "import-partner", "--clear"])
+            self.assertEqual(rc_clr, 0)
+            self.assertEqual(clr_data["status"], "cleared_partner_roster")
+
+
+class TestCodeReviewRegressions(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, dict]:
+        old_stdout = sys.stdout
+        buf = io.StringIO()
+        try:
+            sys.stdout = buf
+            rc = ds.main(argv)
+        finally:
+            sys.stdout = old_stdout
+        return rc, json.loads(buf.getvalue())
+
+    def test_parse_leg_spec_and_cli_verify_lock_with_9_636pm(self) -> None:
+        self.assertEqual(ds._parse_leg_spec("2027-01-04:9-5:9-6:36pm"), (date(2027, 1, 4), "9-5", "9-6:36pm"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36pm:9-5"), (date(2027, 1, 5), "9-6:36pm", "9-5"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36:9-5"), (date(2027, 1, 5), "9-6:36pm", "9-5"))
+        self.assertEqual(ds._parse_leg_spec("2027-01-05:9-6:36pm:9-6:36pm"), (date(2027, 1, 5), "9-6:36pm", "9-6:36pm"))
+        with self.assertRaises(ValueError):
+            ds._parse_leg_spec("invalid_leg")
+
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_b = Path(td) / "roster_b.xlsx"
+            data_dir = Path(td) / "data"
+            _build_profile_b_xlsx(xlsx_b)
+            rc_i, _ = self._run_cli(["--data-dir", str(data_dir), "import", str(xlsx_b)])
+            self.assertEqual(rc_i, 0)
+
+            rc_v, v_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "verify",
+                "--orig", "Alex",
+                "--partner", "Devon",
+                "--leg", "2027-01-04:9-5:9-6:36pm",
+                "--leg", "2027-01-05:9-6:36pm:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_v, 0)
+            self.assertTrue(v_data["verified"])
+
+            rc_l, l_data = self._run_cli([
+                "--data-dir", str(data_dir),
+                "lock",
+                "--orig", "Alex",
+                "--partner", "Devon",
+                "--leg", "2027-01-04:9-5:9-6:36",
+                "--leg", "2027-01-05:9-6:36:9-5",
+                "--today", "2027-01-01",
+                "--json",
+            ])
+            self.assertEqual(rc_l, 0)
+            self.assertTrue(l_data["locked"])
+
+    def test_plan_al_excludes_ala_covered_sat_9_1_and_detects_booked_leave(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 3), "Alex"): "9-1",
+                (date(2027, 4, 10), "Alex"): "ALA",
+            },
+        )
+        p1 = ds.plan_al_period(roster, "Alex", date(2027, 4, 3), date(2027, 4, 9))
+        self.assertEqual(p1["periods"][0]["status"], "ala_covers_9_1")
+        self.assertEqual(p1["swaps_needed"], [])
+
+        p2 = ds.plan_al_period(roster, "Alex", date(2027, 4, 10), date(2027, 4, 16))
+        self.assertEqual(p2["periods"][0]["status"], "sat_already_leave_or_sr")
+        self.assertEqual(p2["swaps_needed"], [])
+
+    def test_shift_hours_non_padded_month_and_unavailable_does_not_corrupt_totals(self) -> None:
+        roster = _make_roster(
+            ["Alex", "Blair"],
+            date(2027, 4, 1),
+            30,
+            overrides={
+                (date(2027, 4, 4), "Alex"): "9-5",
+                (date(2027, 4, 11), "Alex"): "9-5",
+                (date(2027, 4, 18), "Alex"): "9-5",
+                (date(2027, 4, 25), "Alex"): "9-1",
+                (date(2027, 4, 3), "Blair"): "9-5",
+            },
+        )
+        top = ds.suggest_shift_hour_topup(
+            roster,
+            "Alex",
+            year_month="2027-4",
+            today=date(2027, 4, 1),
+            unavailable="2027-04-04,2027-04-11",
+        )
+        self.assertEqual(top["target_month"], "2027-04")
+        apr_row = next(m for m in top["months"] if m["month"] == "2027-04")
+        self.assertEqual(apr_row["shift_duty_hours"], 28.0)
+        self.assertEqual(top["topup_options"], [])
+
+        res = ds.find_swaps(
+            roster,
+            "Alex",
+            date(2027, 4, 4),
+            today=date(2027, 4, 1),
+            unavailable="2027-04-11,2027-04-18",
+        )
+        blair_opts = [o for o in res["options"] if o.partners == ["Blair"]]
+        self.assertTrue(blair_opts)
+        self.assertTrue(
+            any("Alex" in w and "28h -> 20h" in w for w in blair_opts[0].shift_hour_warnings)
+        )
+
+
 class TestPackagingSync(unittest.TestCase):
     def test_gemini_gem_pack_matches_skill_sources(self) -> None:
         repo = Path(__file__).resolve().parents[1]
