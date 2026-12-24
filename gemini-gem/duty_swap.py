@@ -356,6 +356,12 @@ def _load_ooxml_tables(zf: zipfile.ZipFile) -> OoxmlTables:
     return OoxmlTables(shared_strings=shared_strings, struck_xfs=struck_xfs, sheets=sheets)
 
 
+_STRUCTURAL_HEADERS = {
+    "sleeping", "9-6", "9-6:36pm", "9-6:36", "9-5", "1-9", "night",
+    "9-1", "10-6", "day off", "s/l", "queuing priority",
+}
+
+
 def _read_sheet_grid(
     zf: zipfile.ZipFile,
     target: str,
@@ -386,6 +392,11 @@ def _read_sheet_grid(
             active_clean = re.sub(r"\s+", " ", active).strip()
             if active_clean:
                 grid[(rnum, col)] = active_clean
+            elif st_list:
+                st_joined = re.sub(r"\s+", " ", " ".join(st_list)).strip()
+                if st_joined.lower() in _STRUCTURAL_HEADERS:
+                    grid[(rnum, col)] = st_joined
+                    st_list = []
             if st_list:
                 struck[(rnum, col)] = st_list
     return SheetGrid(grid=grid, struck=struck)
@@ -463,6 +474,8 @@ def _extract_staff_mentions(text: str, staff: list[str], aliases: dict[str, str]
     for m in pattern.finditer(cleaned):
         canon = aliases[m.group(1).lower()]
         annot = (m.group(2) or "").strip()
+        if re.fullmatch(r"\(\s*\)", annot):
+            annot = ""
         results.append(StaffMention(staff=canon, annotation=annot))
         matched_spans.append((m.start(), m.end()))
 
@@ -480,15 +493,18 @@ def _extract_staff_mentions(text: str, staff: list[str], aliases: dict[str, str]
         tok = m.group(1).lower()
         if tok in aliases:
             continue
+        annot2 = (m.group(2) or "").strip()
+        if re.fullmatch(r"\(\s*\)", annot2):
+            annot2 = ""
         ckey = re.sub(r"([a-z])\1+", r"\1", tok)
         if ckey in unique_collapsed:
-            results.append(StaffMention(staff=unique_collapsed[ckey], annotation=(m.group(2) or "").strip()))
+            results.append(StaffMention(staff=unique_collapsed[ckey], annotation=annot2))
             matched_spans.append((m.start(), m.end()))
             continue
         if len(tok) >= 5:
             dl_matches = [s for s in single_word_staff if s[0].lower() == tok[0] and _is_damerau_levenshtein_1(tok, s.lower())]
             if len(dl_matches) == 1:
-                results.append(StaffMention(staff=dl_matches[0], annotation=(m.group(2) or "").strip()))
+                results.append(StaffMention(staff=dl_matches[0], annotation=annot2))
                 matched_spans.append((m.start(), m.end()))
     return results
 
@@ -723,7 +739,18 @@ def parse_roster_xlsx(xlsx_path: str | Path) -> RosterData:
                         )
                     elif is_sat:
                         _parse_saturday(
-                            grid, r_start, r_end, dcol, cols, day_map, leave_slots[dt], staff, aliases, multi_staff=multi_staff
+                            grid,
+                            r_start,
+                            r_end,
+                            dcol,
+                            cols,
+                            day_map,
+                            leave_slots[dt],
+                            staff,
+                            aliases,
+                            week_queue_row=week_queue_row,
+                            week_senior_row=week_senior_row,
+                            multi_staff=multi_staff,
                         )
                     else:
                         _parse_weekday(
@@ -806,9 +833,14 @@ def _parse_vertical_day(
                 mentions.extend(_extract_staff_mentions(txt, staff, aliases))
         if label == "S/L":
             for person, annot in mentions:
-                day_map[person].shift = "SL"
-                if annot:
-                    day_map[person].notes.append(annot)
+                low_a = annot.lower()
+                if "sr" in low_a or "ah" in low_a:
+                    if annot:
+                        day_map[person].notes.append(annot)
+                else:
+                    day_map[person].shift = "SL"
+                    if annot:
+                        day_map[person].notes.append(annot)
         elif multi_staff:
             for person, annot in mentions:
                 _apply_shift(day_map[person], label, annot)
@@ -818,20 +850,62 @@ def _parse_vertical_day(
                 _apply_shift(day_map[picked[0]], label, picked[1])
 
 
+def _extract_leave_row_entries(
+    grid: dict[tuple[int, str], str],
+    row: int,
+    dcol: str,
+    cols: list[str],
+    staff: list[str],
+    aliases: dict[str, str],
+    scan_extra_cols: bool,
+) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    dcol_idx = cols.index(dcol) if dcol in cols else 0
+    consumed_next = False
+    txt_main = grid.get((row, dcol), "")
+    if txt_main and txt_main not in {"QUEUING PRIORITY", "Name"} and not txt_main.upper().startswith("SENIOR"):
+        main_mentions = _extract_staff_mentions(txt_main, staff, aliases)
+        if main_mentions and dcol_idx + 1 < len(cols):
+            adj_txt = grid.get((row, cols[dcol_idx + 1]), "")
+            if adj_txt and not _extract_staff_mentions(adj_txt, staff, aliases) and re.match(r"^\(?(?:SR|AH|ALA)\b", adj_txt, re.IGNORECASE):
+                last_p, last_a = main_mentions[-1]
+                adj_wrapped = adj_txt if adj_txt.startswith("(") else f"({adj_txt})"
+                merged_a = f"{last_a} {adj_wrapped}".strip() if last_a else adj_wrapped
+                main_mentions[-1] = StaffMention(staff=last_p, annotation=merged_a)
+                consumed_next = True
+        for person, annot in main_mentions:
+            entries.append((person, annot))
+
+    if scan_extra_cols:
+        start_extra = dcol_idx + (2 if consumed_next else 1)
+        for cc in cols[start_extra:]:
+            txt = grid.get((row, cc), "")
+            if not txt or txt in {"QUEUING PRIORITY", "Name"} or txt.upper().startswith("SENIOR"):
+                continue
+            for person, annot in _extract_staff_mentions(txt, staff, aliases):
+                entries.append((person, annot))
+    return entries
+
+
 def _parse_leave_entry(
     person: str,
     annot: str,
     assign: DayAssignment,
     is_sat: bool,
+    preserve_major_shift: bool = False,
 ) -> None:
     low = annot.lower()
+    if "compen" in low:
+        assign.busy_note = f"{person} {annot}".strip()
+        assign.notes.append(annot)
+        return
     if "(am)" in low:
         assign.half_leave = "AM"
         assign.notes.append(annot)
         if is_sat:
             if assign.shift == "9-9":
                 assign.shift = "1-9"
-            elif assign.shift not in {"Sleeping", "1-9", "Night"}:
+            elif assign.shift not in {"Sleeping", "1-9", "Night"} and not (preserve_major_shift and assign.shift == "9-5"):
                 assign.shift = "AL"
         return
     if "(pm)" in low:
@@ -849,6 +923,14 @@ def _parse_leave_entry(
     if "sr" in low and "sr on" not in low:
         assign.shift = "SR"
         assign.notes.append(annot)
+        return
+    if preserve_major_shift and (
+        assign.shift in {"Sleeping", "Night", "1-9", "9-6", "9-6:36pm", "10-6", "9-9"}
+        or (is_sat and assign.shift == "9-5")
+    ):
+        assign.notes.append("AL-slot-marked")
+        if annot:
+            assign.notes.append(annot)
         return
     if assign.shift not in {"ALA", "AH", "SR", "SL"}:
         assign.shift = "AL"
@@ -895,6 +977,9 @@ def _parse_weekday(
     pmh_row = None
     ten_six_col = None
     ten_six_row = None
+    row_91 = None
+    row_dayoff = None
+    row_sl = None
     meeting_row = week_meeting_row
 
     for r in range(r_start + 1, r_end):
@@ -909,6 +994,12 @@ def _parse_weekday(
             elif v == "10-6" and ten_six_row is None:
                 ten_six_row = r
                 ten_six_col = cc
+            elif v == "9-1" and row_91 is None:
+                row_91 = r
+            elif v == "Day Off" and row_dayoff is None:
+                row_dayoff = r
+            elif v == "S/L" and row_sl is None:
+                row_sl = r
             elif "MEETING" in v and "TRAINING" in v and meeting_row is None:
                 meeting_row = r
 
@@ -916,16 +1007,14 @@ def _parse_weekday(
     wkday_leaves: list[tuple[str, str]] = []
     full_day_leave_staff: set[str] = set()
     for r in range(r_start + 1, leave_end):
-        txt = grid.get((r, dcol), "")
-        if not txt or txt in {"QUEUING PRIORITY", "Name"} or txt.upper().startswith("SENIOR"):
-            continue
-        for person, annot in _extract_staff_mentions(txt, staff, aliases):
+        for person, annot in _extract_leave_row_entries(grid, r, dcol, cols, staff, aliases, scan_extra_cols=multi_staff):
             day_leaves.append(f"{person}{annot}")
             wkday_leaves.append((person, annot))
-            if "(am)" not in annot.lower() and "(pm)" not in annot.lower():
+            low = annot.lower()
+            if "(am)" not in low and "(pm)" not in low and "compen" not in low:
                 full_day_leave_staff.add(person)
 
-    if queue_row is not None and shift_hdr_row is not None and queue_row < shift_hdr_row:
+    if not multi_staff and queue_row is not None and shift_hdr_row is not None and queue_row < shift_hdr_row:
         for r in range(queue_row + 1, shift_hdr_row):
             txt = grid.get((r, dcol), "")
             if not txt:
@@ -937,7 +1026,10 @@ def _parse_weekday(
                     wkday_leaves.append((person, annot))
 
     if shift_hdr_row is not None:
-        shift_end = min(x for x in [pmh_row, ten_six_row, meeting_row, r_end] if x is not None)
+        shift_end = min(
+            x for x in [pmh_row, ten_six_row, row_91, row_dayoff, row_sl, meeting_row, r_end]
+            if x is not None and x > shift_hdr_row
+        )
         for cc, sh_code in col_shift_map.items():
             mentions: list[tuple[str, str]] = []
             for r in range(shift_hdr_row + 1, shift_end):
@@ -950,8 +1042,7 @@ def _parse_weekday(
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
             if multi_staff:
                 for person, annot in mentions:
-                    if person not in full_day_leave_staff:
-                        _apply_shift(day_map[person], sh_code, annot)
+                    _apply_shift(day_map[person], sh_code, annot)
             else:
                 picked = _pick_last_active(mentions, full_day_leave_staff)
                 if picked:
@@ -969,6 +1060,8 @@ def _parse_weekday(
             _apply_shift(day_map[picked_106[0]], "10-6", picked_106[1])
 
     eff_meeting_row = meeting_row
+    if eff_meeting_row is None and row_sl is not None:
+        eff_meeting_row = row_sl
     if eff_meeting_row is None and pmh_row is not None:
         eff_meeting_row = pmh_row + 4
     if eff_meeting_row is not None:
@@ -985,7 +1078,7 @@ def _parse_weekday(
                     day_map[person].notes.append(txt)
 
     for person, annot in wkday_leaves:
-        _parse_leave_entry(person, annot, day_map[person], is_sat=False)
+        _parse_leave_entry(person, annot, day_map[person], is_sat=False, preserve_major_shift=multi_staff)
 
 
 def _parse_saturday(
@@ -998,6 +1091,8 @@ def _parse_saturday(
     day_leaves: list[str],
     staff: list[str],
     aliases: dict[str, str],
+    week_queue_row: int | None = None,
+    week_senior_row: int | None = None,
     multi_staff: bool = False,
 ) -> None:
     shift_hdr_row = None
@@ -1021,22 +1116,22 @@ def _parse_saturday(
         elif grid.get((r, cols[0]), "") == "S/L" or v == "S/L":
             row_sl = r
 
-    leave_end = shift_hdr_row if shift_hdr_row is not None else r_end
+    if multi_staff:
+        leave_end = min(
+            x for x in [week_senior_row, week_queue_row, r_start + 3, shift_hdr_row, r_end]
+            if x is not None
+        )
+    else:
+        leave_end = shift_hdr_row if shift_hdr_row is not None else r_end
     sat_leave_entries: list[tuple[str, str]] = []
     sat_full_leave_staff: set[str] = set()
     for r in range(r_start + 1, leave_end):
-        for cc in cols:
-            if cc == cols[0]:
-                continue
-            txt = grid.get((r, cc), "")
-            if not txt:
-                continue
-            for person, annot in _extract_staff_mentions(txt, staff, aliases):
-                day_leaves.append(f"{person}{annot}")
-                sat_leave_entries.append((person, annot))
-                low = annot.lower()
-                if "(am)" not in low and "(pm)" not in low:
-                    sat_full_leave_staff.add(person)
+        for person, annot in _extract_leave_row_entries(grid, r, dcol, cols, staff, aliases, scan_extra_cols=True):
+            day_leaves.append(f"{person}{annot}")
+            sat_leave_entries.append((person, annot))
+            low = annot.lower()
+            if "(am)" not in low and "(pm)" not in low and "compen" not in low:
+                sat_full_leave_staff.add(person)
 
     if shift_hdr_row is not None:
         end_full = row_91 if row_91 is not None else (row_dayoff or r_end)
@@ -1052,8 +1147,7 @@ def _parse_saturday(
                     mentions.extend(_extract_staff_mentions(txt, staff, aliases))
             if multi_staff:
                 for person, annot in mentions:
-                    if person not in sat_full_leave_staff:
-                        _apply_shift(day_map[person], sh_code, annot)
+                    _apply_shift(day_map[person], sh_code, annot)
             else:
                 picked = _pick_last_active(mentions, sat_full_leave_staff)
                 if picked:
@@ -1096,7 +1190,7 @@ def _parse_saturday(
                     day_map[person].notes.append(annot)
 
     for person, annot in sat_leave_entries:
-        _parse_leave_entry(person, annot, day_map[person], is_sat=True)
+        _parse_leave_entry(person, annot, day_map[person], is_sat=True, preserve_major_shift=multi_staff)
 
 
 def _is_true_rest_day(roster: RosterData, staff_name: str, d: date, shift: str) -> bool:

@@ -1308,6 +1308,104 @@ class TestMultiProfileParser(unittest.TestCase):
             night_names = {m["staff"] for m in cw["shifts"].get("Night", [])}
             self.assertEqual(night_names, {"Blair", "Robin"})
 
+    def test_profile_b_visual_audit_regressions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xlsx = Path(td) / "profile_b_audit.xlsx"
+            entries = [
+                "Name", "Alex", "Blair", "Casey", "Devon",
+                "Sleeping", "9-6:36pm", "1-9", "Night", "9-5", "9-1", "Day Off", "S/L",
+                "QUEUING PRIORITY", "SR for 3/1/2027", "AH for 1/1/2027",
+                "Devon (2p-5p compen)", "Casey (am)", "Alex (SR on ??)", "Blair (am) meeting",
+            ]
+            idx = {s: i for i, s in enumerate(entries)}
+
+            def sc(ref: str, key: str, style: int = 0) -> str:
+                s_attr = f' s="{style}"' if style else ""
+                return f'<c r="{ref}" t="s"{s_attr}><v>{idx[key]}</v></c>'
+
+            def nc(ref: str, num: int) -> str:
+                return f'<c r="{ref}"><v>{num}</v></c>'
+
+            sst = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                f'<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="{len(entries)}" uniqueCount="{len(entries)}">'
+                + "".join(f"<si><t>{s}</t></si>" for s in entries)
+                + "</sst>"
+            )
+            styles = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<fonts count="2"><font><name val="Calibri"/></font><font><strike/><name val="Calibri"/></font></fonts>'
+                '<fills count="1"><fill><patternFill patternType="none"/></fill></fills>'
+                '<borders count="1"><border/></borders>'
+                '<cellXfs count="2"><xf fontId="0" fillId="0" borderId="0"/><xf fontId="1" fillId="0" borderId="0"/></cellXfs>'
+                "</styleSheet>"
+            )
+            wb = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Balance" sheetId="1" r:id="rId1"/><sheet name="Jan27" sheetId="2" r:id="rId2"/></sheets>'
+                "</workbook>"
+            )
+            rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+                "</Relationships>"
+            )
+            bal = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                f'<row r="1">{sc("A1", "Name")}</row>'
+                f'<row r="2">{sc("A2", "Alex")}</row>'
+                f'<row r="3">{sc("A3", "Blair")}</row>'
+                f'<row r="4">{sc("A4", "Casey")}</row>'
+                f'<row r="5">{sc("A5", "Devon")}</row>'
+                "</sheetData></worksheet>"
+            )
+            jan = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                f'<row r="4">{nc("A4", 3)}{nc("E4", 4)}{nc("J4", 5)}{nc("O4", 6)}{nc("AD4", 9)}</row>'
+                f'<row r="5">{sc("A5", "Sleeping")}{sc("E5", "Alex")}{sc("F5", "SR for 3/1/2027")}{sc("G5", "Devon (2p-5p compen)")}{sc("J5", "Blair")}{sc("K5", "AH for 1/1/2027")}{sc("L5", "Casey")}{sc("O5", "Alex")}{sc("AD5", "Devon")}</row>'
+                f'<row r="6">{sc("A6", "Blair")}{sc("AD6", "Alex")}</row>'
+                f'<row r="8">{sc("E8", "QUEUING PRIORITY")}</row>'
+                f'<row r="9">{sc("AD9", "Casey (am)")}</row>'
+                f'<row r="10">{sc("A10", "S/L")}{sc("E10", "Sleeping", style=1)}{sc("F10", "9-6:36pm")}{sc("G10", "1-9")}{sc("H10", "Night", style=1)}{sc("J10", "Sleeping")}{sc("K10", "9-6:36pm")}{sc("O10", "Sleeping")}{sc("P10", "9-6:36pm")}{sc("AD10", "Sleeping", style=1)}{sc("AE10", "9-5")}{sc("AF10", "1-9")}{sc("AG10", "Night")}</row>'
+                f'<row r="11">{sc("A11", "Alex (SR on ??)")}{sc("E11", "Blair")}{sc("F11", "Casey")}{sc("H11", "Devon")}{sc("O11", "Alex")}{sc("AD11", "Blair")}{sc("AE11", "Casey")}{sc("AG11", "Devon")}</row>'
+                f'<row r="12">{sc("O12", "9-1")}{sc("AD12", "9-1")}</row>'
+                f'<row r="13">{sc("O13", "S/L")}{sc("AD13", "Alex")}</row>'
+                f'<row r="14">{sc("O14", "Blair (am) meeting")}</row>'
+                "</sheetData></worksheet>"
+            )
+            with zipfile.ZipFile(xlsx, "w") as zf:
+                zf.writestr("xl/workbook.xml", wb)
+                zf.writestr("xl/_rels/workbook.xml.rels", rels)
+                zf.writestr("xl/sharedStrings.xml", sst)
+                zf.writestr("xl/styles.xml", styles)
+                zf.writestr("xl/worksheets/sheet1.xml", bal)
+                zf.writestr("xl/worksheets/sheet2.xml", jan)
+
+            r = ds.parse_roster_xlsx(xlsx)
+            self.assertEqual(r.schedule[date(2027, 1, 3)]["Alex"].shift, "Off")
+            self.assertEqual(r.schedule[date(2027, 1, 4)]["Alex"].shift, "SR")
+            self.assertEqual(r.schedule[date(2027, 1, 4)]["Blair"].shift, "Sleeping")
+            self.assertEqual(r.schedule[date(2027, 1, 4)]["Casey"].shift, "9-6:36pm")
+            self.assertEqual(r.schedule[date(2027, 1, 4)]["Devon"].shift, "Night")
+            self.assertIn("compen", r.schedule[date(2027, 1, 4)]["Devon"].busy_note)
+            self.assertEqual(r.schedule[date(2027, 1, 5)]["Blair"].shift, "AH")
+            self.assertEqual(r.schedule[date(2027, 1, 5)]["Casey"].shift, "AL")
+            self.assertEqual(r.schedule[date(2027, 1, 6)]["Alex"].shift, "Sleeping")
+            self.assertIn("AL-slot-marked", r.schedule[date(2027, 1, 6)]["Alex"].notes)
+            self.assertEqual(r.schedule[date(2027, 1, 6)]["Blair"].shift, "9-5")
+            self.assertIn("meeting", r.schedule[date(2027, 1, 6)]["Blair"].busy_note)
+            self.assertEqual(r.schedule[date(2027, 1, 9)]["Alex"].shift, "AL")
+            self.assertEqual(r.schedule[date(2027, 1, 9)]["Blair"].shift, "Sleeping")
+            self.assertEqual(r.schedule[date(2027, 1, 9)]["Casey"].shift, "9-5")
+            self.assertEqual(r.schedule[date(2027, 1, 9)]["Devon"].shift, "Night")
+
 
 class TestFairPaybackAlaShiftHoursAnd9636(unittest.TestCase):
     def test_fair_payback_strictly_outranks_1_9_favor_and_no_favor_flag_hides_favors(self) -> None:
