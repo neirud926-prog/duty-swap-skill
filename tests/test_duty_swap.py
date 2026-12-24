@@ -655,6 +655,30 @@ class TestVisualAuditParserRegressions(unittest.TestCase):
         self.assertEqual(day_sat["Charlie"].shift, "AL")
         self.assertEqual(day_sat["David"].shift, "ALA")
 
+    def test_profile_a_unswapped_major_shift_preserved_over_tentative_al_slot(self) -> None:
+        staff = ["Alice", "Bob", "Charlie", "David"]
+        aliases = ds._build_aliases(staff)
+        grid = {
+            (4, "E"): "11",
+            (5, "E"): "Alice",
+            (6, "E"): "Charlie",
+            (11, "E"): "Sleeping",
+            (11, "F"): "9-6",
+            (11, "G"): "1-9",
+            (11, "H"): "Night",
+            (12, "F"): "Alice Bob",
+            (12, "G"): "Charlie",
+            (12, "H"): "David",
+        }
+        day_thu = {s: ds.DayAssignment("9-5") for s in staff}
+        leaves: list[str] = []
+        ds._parse_weekday(grid, 4, 22, "E", ["D", "E", "F", "G", "H"], day_thu, leaves, staff, aliases)
+        self.assertEqual(day_thu["Alice"].shift, "AL")
+        self.assertEqual(day_thu["Bob"].shift, "9-6")
+        self.assertEqual(day_thu["Charlie"].shift, "1-9")
+        self.assertIn("AL-slot-marked", day_thu["Charlie"].notes)
+        self.assertEqual(day_thu["David"].shift, "Night")
+
 
 class TestPreferenceFilters(unittest.TestCase):
     def test_avoid_months_and_avoid_shifts_filters(self) -> None:

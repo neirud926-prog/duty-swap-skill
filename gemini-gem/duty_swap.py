@@ -801,6 +801,8 @@ def _pick_last_active(
     eligible = [(p, a) for p, a in mentions if p not in full_day_leave_staff]
     if eligible:
         return eligible[-1]
+    if mentions:
+        return mentions[-1]
     return None
 
 
@@ -1078,7 +1080,7 @@ def _parse_weekday(
                     day_map[person].notes.append(txt)
 
     for person, annot in wkday_leaves:
-        _parse_leave_entry(person, annot, day_map[person], is_sat=False, preserve_major_shift=multi_staff)
+        _parse_leave_entry(person, annot, day_map[person], is_sat=False, preserve_major_shift=True)
 
 
 def _parse_saturday(
@@ -1190,7 +1192,7 @@ def _parse_saturday(
                     day_map[person].notes.append(annot)
 
     for person, annot in sat_leave_entries:
-        _parse_leave_entry(person, annot, day_map[person], is_sat=True, preserve_major_shift=multi_staff)
+        _parse_leave_entry(person, annot, day_map[person], is_sat=True, preserve_major_shift=True)
 
 
 def _is_true_rest_day(roster: RosterData, staff_name: str, d: date, shift: str) -> bool:
